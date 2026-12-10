@@ -6,6 +6,7 @@
 //! per-run token (QR printed on startup).
 
 mod bridge;
+mod redact;
 mod telegram;
 mod web;
 
@@ -22,6 +23,8 @@ fn help() -> ! {
          --telegram <TOKEN>      Enable the Telegram bot (or env TELEGRAM_BOT_TOKEN)\n  \
          --telegram-chat <ID>    Allowlisted chat id (or env TELEGRAM_CHAT_ID);\n                          \
          without it the bot only replies with pairing instructions\n  \
+         --no-redact             Send terminal snippets to Telegram as they are\n                          \
+         (by default API keys, tokens and passwords are masked)\n  \
          --json                  Print a machine-readable ready line (for supervisors),\n                          \
          then a \"urls\" line whenever the addresses change\n  \
          --parent-pid <PID>      Exit when that process dies (supervised mode)\n  \
@@ -94,6 +97,7 @@ async fn main() {
     let mut port: u16 = 7423;
     let mut socket: Option<String> = None;
     let mut view_only = false;
+    let mut redact = true;
     let mut json_mode = false;
     let mut parent_pid: Option<u32> = None;
     let mut tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
@@ -105,6 +109,7 @@ async fn main() {
             "--port" => port = args.next().and_then(|v| v.parse().ok()).unwrap_or(7423),
             "--socket" => socket = args.next(),
             "--view-only" => view_only = true,
+            "--no-redact" => redact = false,
             "--json" => json_mode = true,
             "--parent-pid" => parent_pid = args.next().and_then(|v| v.parse().ok()),
             "--telegram" => tg_token = args.next(),
@@ -164,7 +169,7 @@ async fn main() {
 
     if let Some(token) = tg_token.filter(|t| !t.is_empty()) {
         telegram::start(
-            telegram::Config { token, chat_id: tg_chat.filter(|c| !c.is_empty()), view_only },
+            telegram::Config { token, chat_id: tg_chat.filter(|c| !c.is_empty()), view_only, redact },
             hub.clone(),
         );
     }

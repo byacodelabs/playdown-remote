@@ -39,6 +39,7 @@ USAGE: playdown-remote [OPTIONS]
   --view-only             Disable input from remote clients
   --telegram <TOKEN>      Enable the Telegram bot (or env TELEGRAM_BOT_TOKEN)
   --telegram-chat <ID>    Allowlisted chat id (or env TELEGRAM_CHAT_ID)
+  --no-redact             Send terminal snippets to Telegram as they are
 ```
 
 ## On the phone
@@ -87,6 +88,23 @@ inline **Enter / Esc / 1 / 2 / 3 / ^C** keys, 🟢 done notifications, plus
 `/status`, `/send <n> <text>`, and `/tail <n>`. Only the allowlisted chat id
 can interact — every other chat is ignored. With `--view-only` the bot only
 notifies; it can't type.
+
+**Secrets are masked before a snippet leaves your machine.** The lines the bot
+sends (alerts and `/tail`) pass through a filter that hides API keys and
+tokens (Anthropic, OpenAI, GitHub, GitLab, Slack, AWS, Google, SendGrid,
+Hugging Face, npm, Telegram, JWTs), `Bearer`/`Basic` headers, `name=value`
+pairs for names like `api_key`, `secret`, `token` and `password`, passwords
+inside URLs, and PEM private keys. A key with a known prefix keeps its first 4
+characters (`ghp_****`); anything else becomes `****`. Pass `--no-redact` to
+send text unchanged.
+
+This is pattern matching, not a guarantee:
+
+- A secret with an unusual shape is not caught.
+- A token that the terminal app wraps onto two lines is masked on the first
+  line only.
+- The phone web page is not filtered: it shows your terminal as it is, over
+  your own LAN or Tailscale.
 
 ## Security model
 

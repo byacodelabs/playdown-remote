@@ -17,6 +17,8 @@ pub struct Config {
     /// Allowlisted chat. None = pairing mode: reply with the chat id, allow nothing.
     pub chat_id: Option<String>,
     pub view_only: bool,
+    /// Mask secrets in the terminal snippets sent to Telegram (--no-redact turns it off).
+    pub redact: bool,
 }
 
 /// Virtual screen size: wide enough for a desktop-sized PTY (cursor writes
@@ -144,6 +146,10 @@ fn tail_snippet(st: &State, id: &str, max_lines: usize) -> Option<String> {
     let screens = st.screens.lock().unwrap();
     let parser = screens.get(id)?;
     let contents = parser.screen().contents();
+    // Redact the whole screen, not just the lines we keep: a private key's
+    // BEGIN line can sit above the cut, and a token must be seen whole before
+    // the 3200-byte cut below can split it.
+    let contents = if st.cfg.redact { crate::redact::redact(&contents) } else { contents };
     let lines: Vec<String> = contents.lines().map(clean_line).filter(|l| !l.is_empty()).collect();
     let take = lines.len().min(max_lines);
     let mut snip = lines[lines.len() - take..].join("\n");
@@ -419,5 +425,102 @@ async fn poll_updates(st: Arc<State>) {
                 Some(_) => {} // unknown chat: silence
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One-shot Telegram API stand-in: answers a single request and hands the
+    /// raw request (headers + JSON body) back through the channel.
+    async fn mock_api() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let reply = "{\"ok\":true}";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                reply.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        (url, rx)
+    }
+
+    fn state(redact: bool, screen_bytes: &[u8]) -> Arc<State> {
+        let (to_tx, _to_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let hub = Arc::new(Hub {
+            to_bridge: to_tx,
+            events: tokio::sync::broadcast::channel(8).0,
+            last_sessions: Mutex::new(Some(
+                r#"{"ev":"sessions","sessions":[{"id":"s1","label":"zsh","status":"idle"}]}"#.to_string(),
+            )),
+            connected: Mutex::new(true),
+            viewers: AtomicU32::new(0),
+        });
+        let mut parser = vt100::Parser::new(VT_ROWS, VT_COLS, 0);
+        parser.process(screen_bytes);
+        let mut screens = HashMap::new();
+        screens.insert("s1".to_string(), parser);
+        Arc::new(State {
+            cfg: Config { token: "TEST".into(), chat_id: Some("42".into()), view_only: false, redact },
+            hub,
+            http: reqwest::Client::new(),
+            screens: Mutex::new(screens),
+        })
+    }
+
+    /// Run `/tail 1` against the mock API and return what Telegram would see.
+    async fn tail_request(redact: bool, screen: &str) -> String {
+        let (url, rx) = mock_api().await;
+        std::env::set_var("TELEGRAM_API", &url);
+        let st = state(redact, screen.as_bytes());
+        handle_command(&st, "42", "/tail 1").await;
+        rx.await.unwrap()
+    }
+
+    // One test, both modes in sequence: TELEGRAM_API is process-wide, so two
+    // tests setting it would race.
+    #[tokio::test]
+    async fn tail_masks_secrets_unless_disabled() {
+        // Built at runtime so no full token literal sits in the source.
+        let token = format!("{}{}", "ghp_", "0123456789abcdefghij0123456789");
+        let screen = format!("$ export GITHUB_TOKEN={token}\r\n$ echo done\r\n");
+
+        let masked = tail_request(true, &screen).await;
+        assert!(masked.contains("sendMessage"), "expected a sendMessage call: {masked}");
+        assert!(!masked.contains(&token), "token leaked to Telegram: {masked}");
+        assert!(masked.contains("ghp_****"), "expected the mask: {masked}");
+        assert!(masked.contains("echo done"), "ordinary output must survive: {masked}");
+
+        let raw = tail_request(false, &screen).await;
+        assert!(raw.contains(&token), "--no-redact must send the text as is: {raw}");
     }
 }
