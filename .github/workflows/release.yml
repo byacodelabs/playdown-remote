@@ -1,7 +1,14 @@
 name: Release
 
-# Build & publish binaries when a version tag (vX.Y.Z) is pushed:
+# Build and publish binaries when a version tag (vX.Y.Z) is pushed:
 #   git tag v0.1.0 && git push origin v0.1.0
+# Run it by hand (Actions > Release > Run workflow) for a dry run: every
+# binary is built and kept as a workflow artifact, and nothing is released.
+#
+# Token: no job that runs third-party code (cargo build scripts and proc
+# macros of every dependency) gets write access. The builds run with a
+# read-only token and hand their files over as workflow artifacts; only the
+# `release` job can write, and it runs nothing but the GitHub CLI.
 on:
   push:
     tags:
@@ -9,38 +16,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # The version in the asset names: the tag, or "dry-run".
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
 
 jobs:
-  # Create the draft ONCE and hand its id to every build. Letting each matrix
-  # job run `gh release create` is a race: two jobs can both create a draft for
-  # the same tag, and a draft has no tag attached yet ("untagged-..."), so the
-  # follow-up `gh release upload <tag>` finds neither - v0.2.4 first shipped as
-  # two empty drafts that way.
-  create-release:
-    runs-on: ubuntu-latest
-    outputs:
-      release_id: ${{ steps.mk.outputs.id }}
-    steps:
-      - name: Create or reuse the draft release
-        id: mk
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          id=$(gh api "repos/$REPO/releases?per_page=100" \
-                 --jq ".[] | select(.tag_name==\"$TAG\") | .id" | sed -n 1p)
-          if [ -z "$id" ]; then
-            id=$(gh api --method POST "repos/$REPO/releases" \
-                   -f tag_name="$TAG" -f name="playdown-remote $TAG" \
-                   -f body="Remote access companion for Playdown. Download the binary for your platform below." \
-                   -F draft=true -F prerelease=false --jq .id)
-          fi
-          echo "id=$id" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -60,63 +43,97 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+
+      # Pinned on master, not on the action's `stable` branch: that branch is
+      # regenerated (force-pushed) on every upstream change.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.name }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
         run: |
-          ASSET="playdown-remote-${{ github.ref_name }}-${{ matrix.name }}.tar.gz"
+          ASSET="playdown-remote-${VERSION}-${{ matrix.name }}.tar.gz"
           tar -C "target/${{ matrix.target }}/release" -czf "$ASSET" playdown-remote
           shasum -a 256 "$ASSET" > "$ASSET.sha256"
 
-      - name: Upload to the draft release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ matrix.name }}
+          path: playdown-remote-*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Runs only for a version tag, after every build has succeeded, so a failed
+  # build leaves no release behind. Creates (or reuses) the draft, uploads
+  # every file, checks the set is complete, then publishes: `releases/latest`
+  # never serves a partial set.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Create the draft, upload, publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-        # Upload by release id: `gh release upload <tag>` can't address a draft
-        # reliably, since a draft carries no tag until it is published.
         run: |
-          for f in playdown-remote-*.tar.gz playdown-remote-*.sha256; do
+          set -euo pipefail
+          # A draft carries no tag until it is published, so find it in the
+          # list and address it by id.
+          id=$(gh api "repos/$REPO/releases?per_page=100" \
+                 --jq ".[] | select(.tag_name==\"$TAG\") | .id" | sed -n 1p)
+          if [ -z "$id" ]; then
+            id=$(gh api --method POST "repos/$REPO/releases" \
+                   -f tag_name="$TAG" -f name="playdown-remote $TAG" \
+                   -f body="Remote access companion for Playdown. Download the binary for your platform below." \
+                   -F draft=true -F prerelease=false --jq .id)
+          fi
+
+          for f in assets/*; do
             name=$(basename "$f")
-            # Replace an asset of the same name first: re-running a release
-            # (or resuming a half-finished one) would otherwise fail the whole
-            # job with 422 already_exists and skip publish.
-            old=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets" \
+            # Replace a same-named asset so a re-run doesn't fail with 422.
+            old=$(gh api "repos/$REPO/releases/$id/assets?per_page=100" \
                     --jq ".[] | select(.name==\"$name\") | .id" | sed -n 1p)
             if [ -n "$old" ]; then
               gh api --method DELETE "repos/$REPO/releases/assets/$old" >/dev/null
             fi
             gh api --method POST \
-              "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$name" \
+              "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$name" \
               -H "Content-Type: application/octet-stream" \
               --input "$f" --jq '"uploaded " + .name'
           done
 
-  # Flip the draft to a published "latest" release only after every platform
-  # has finished uploading, so `releases/latest` never serves a partial set.
-  publish:
-    needs: [create-release, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api --method PATCH \
-            "repos/${{ github.repository }}/releases/${{ needs.create-release.outputs.release_id }}" \
+          # Every platform present, or no publish.
+          names=$(gh api "repos/$REPO/releases/$id/assets?per_page=100" --jq '.[].name')
+          missing=0
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            for ext in tar.gz tar.gz.sha256; do
+              grep -qx "playdown-remote-$TAG-$p.$ext" <<<"$names" \
+                || { echo "missing asset: playdown-remote-$TAG-$p.$ext"; missing=1; }
+            done
+          done
+          [ "$missing" = 0 ]
+
+          gh api --method PATCH "repos/$REPO/releases/$id" \
             -F draft=false -F make_latest=true --jq '"published: " + .html_url'
