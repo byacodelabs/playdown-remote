@@ -114,6 +114,13 @@
 
   /* ---- quick actions: floating button, its radial menu, bottom sheets ---- */
   .hide { display: none !important; }
+  #pasteTip {
+    position: absolute; z-index: 5; padding: 9px 18px; border-radius: 10px;
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+    font-size: 15px; font-family: inherit; box-shadow: 0 6px 18px rgba(0, 0, 0, .55);
+    touch-action: manipulation;
+  }
+  #pasteTip:active { background: #30363d; }
   #err {
     padding: 8px 12px; flex-shrink: 0; cursor: pointer;
     background: #3d1d1d; border-bottom: 1px solid #f85149; color: #ffb4ac; font-size: 12.5px;
@@ -449,6 +456,7 @@
   <div id="viewTerm">
     <main>
       <div id="term"></div>
+      <button id="pasteTip" class="hide">Paste</button>
       <div id="radial" class="hide"><div id="radialHint"></div></div>
       <button id="fab" class="hide" aria-label="Quick actions"></button>
     </main>
@@ -462,6 +470,7 @@
       <button data-seq="&#27;[C">→</button>
       <button data-seq="&#13;">↵</button>
       <button data-seq="&#3;">^C</button>
+      <button id="pasteKey">paste</button>
       <button id="fontMinus">A−</button>
       <button id="fontPlus">A+</button>
     </div>
@@ -761,6 +770,7 @@
     const el = $("term");
     let lastY = null, lastT = 0, lastX = 0, acc = 0, velocity = 0, glide = 0;
     let startX = 0, startY = 0, startT = 0, moved = false;
+    let hold = 0, held = false; // a still finger for HOLD_MS shows Paste
     const cell = () => el.clientHeight / term.rows;
     const rel = (t) => {
       const r = el.getBoundingClientRect();
@@ -773,12 +783,17 @@
       startX = lastX; startY = lastY; startT = e.timeStamp; moved = false;
       acc = 0; velocity = 0;
       cancelAnimationFrame(glide);
+      clearTimeout(hold);
+      held = false;
+      if (!VIEW_ONLY && e.touches.length === 1) {
+        hold = setTimeout(() => { held = true; showPasteTip(startX, startY); }, HOLD_MS);
+      }
     }, { passive: true });
     el.addEventListener("touchmove", (e) => {
       if (lastY == null) return;
       e.preventDefault(); // stop page rubber-banding; taps still focus
       const t = e.touches[0];
-      if (Math.abs(t.clientX - startX) + Math.abs(t.clientY - startY) > 10) moved = true;
+      if (Math.abs(t.clientX - startX) + Math.abs(t.clientY - startY) > 10) { moved = true; clearTimeout(hold); }
       const dy = lastY - t.clientY;
       const dt = Math.max(1, e.timeStamp - lastT);
       velocity = dy / dt;
@@ -791,8 +806,12 @@
         acc -= lines * cell();
       }
     }, { passive: false });
+    el.addEventListener("touchcancel", () => clearTimeout(hold));
     el.addEventListener("touchend", (e) => {
       lastY = null;
+      clearTimeout(hold);
+      // A hold ends here: the Paste bubble stays up, nothing else happens.
+      if (held) { held = false; velocity = 0; e.preventDefault(); return; }
       // Quick tap on a mouse-capturing TUI → forward as ONE click (switch
       // herdr/tmux tabs, pick list rows). preventDefault stops iOS from
       // synthesizing mousedown/mouseup afterwards — xterm would translate
@@ -828,6 +847,10 @@
       press(b, () => sendData(b.dataset.seq));
     }
     press($("ctrlKey"), () => setCtrl(!ctrlArmed));
+    // click, not press(): Paste opens a box over the screen, and the click a
+    // browser sends after a pointerup would land on its shade and close it.
+    if (VIEW_ONLY) $("pasteKey").classList.add("hide");
+    else $("pasteKey").addEventListener("click", pasteToTerm);
     const setFont = (delta) => {
       term.options.fontSize = Math.max(8, Math.min(20, term.options.fontSize + delta));
       refit();
@@ -1004,6 +1027,57 @@
     $("sheet").classList.add("hide");
     $("sheetShade").classList.add("hide");
     if (rec) { try { rec.abort(); } catch (e) { /* already stopped */ } rec = null; }
+  }
+
+  // Paste into the terminal. A page may read the clipboard from its own button
+  // only over https, and not at all on older iOS. This page is plain http, so
+  // the dependable path is the phone's own Paste in a text box: what lands
+  // there goes on to the terminal at once.
+  const HOLD_MS = 500;
+  function showPasteTip(x, y) {
+    const tip = $("pasteTip"), area = tip.parentNode.getBoundingClientRect();
+    tip.classList.remove("hide");
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    let top = y - area.top - h - 18; // above the finger, where it can be seen
+    if (top < 4) top = y - area.top + 24;
+    tip.style.left = Math.max(4, Math.min(area.width - w - 4, x - area.left - w / 2)) + "px";
+    tip.style.top = top + "px";
+  }
+  function hidePasteTip() { $("pasteTip").classList.add("hide"); }
+  function pasteToTerm() {
+    hidePasteTip();
+    if (VIEW_ONLY || !term) return;
+    const cb = navigator.clipboard;
+    if (!(cb && cb.readText && window.isSecureContext)) return openPaste();
+    cb.readText().then((t) => {
+      if (!t) return openPaste();
+      term.paste(t);
+      term.focus();
+    }, openPaste);
+  }
+  function openPaste() {
+    const ta = el("textarea", { className: "field", rows: 3, placeholder: "Hold here, then tap Paste" });
+    const note = el("div", { className: "note", textContent: "Pasted text goes straight to the terminal, without Enter." });
+    ta.addEventListener("paste", (e) => {
+      const t = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (!t || ta.value) return; // added to typed text: the buttons send it
+      e.preventDefault();
+      closeSheet();
+      term.paste(t);
+      term.focus();
+    });
+    const done = (enter) => () => {
+      const text = ta.value;
+      closeSheet();
+      if (text) term.paste(text);
+      if (text && enter) setTimeout(() => sendData("\r"), 120);
+      else term.focus();
+    };
+    const btns = el("div", { className: "btns" });
+    btns.appendChild(el("button", { textContent: "Insert", onclick: done(false) }));
+    btns.appendChild(el("button", { className: "primary", textContent: "Send", onclick: done(true) }));
+    openSheet("Paste", [ta, note, btns]);
+    ta.focus();
   }
 
   // Voice: browsers allow their speech API on https only, and this page is
@@ -2192,6 +2266,7 @@
     renderHeader();
     closeRadial();
     closeSheet();
+    hidePasteTip();
     if (term) term.blur(); // let the iOS keyboard close
   }
 
@@ -2261,6 +2336,10 @@
   addEventListener("hashchange", () => location.reload());
 
   $("back").addEventListener("click", goBack);
+  $("pasteTip").addEventListener("click", pasteToTerm); // click: see the paste key
+  const awayFromTip = (e) => { if (!$("pasteTip").contains(e.target)) hidePasteTip(); };
+  document.addEventListener("touchstart", awayFromTip, true);
+  document.addEventListener("mousedown", awayFromTip, true);
   $("err").addEventListener("click", () => $("err").classList.add("hide"));
   initKeybar();
   initQuick();
