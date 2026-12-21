@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>Playdown Remote</title>
 <link rel="stylesheet" href="/assets/xterm.css" />
 <style>
@@ -18,7 +18,7 @@
     /* Pinned so iOS can't pan the layout when the keyboard opens; the height
        is synced to visualViewport so nothing hides behind the keyboard. */
     position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: 100%;
-    overscroll-behavior: none;
+    overscroll-behavior: none; touch-action: manipulation;
   }
   header {
     display: flex; align-items: center;
@@ -35,6 +35,7 @@
     font-size: 24px; line-height: 1; padding: 0 8px 3px 0; cursor: pointer;
   }
   #hdrSession { display: none; align-items: center; min-width: 0; }
+  #hdrSession .badge { margin-left: 8px; }
   #hdrSession .nm {
     font-weight: 700; font-size: 15px; margin-left: 8px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -49,13 +50,15 @@
     color: #8d96a0; margin: 0 2px 8px;
   }
   .sect h2 > span { margin-right: 7px; }
-  .actions { display: flex; margin-bottom: 18px; }
+  .actions { display: flex; flex-wrap: wrap; margin-bottom: 18px; }
   .actions button {
     flex: 1; padding: 11px; border-radius: 10px;
     border: 1px dashed #30363d; background: #161b22; color: #8d96a0;
     font-size: 14px; font-weight: 600; font-family: inherit; cursor: pointer;
   }
-  .actions button + button { margin-left: 8px; }
+  .actions button { flex: 1 1 28%; margin: 0 8px 8px 0; }
+  .actions button:last-child { margin-right: 0; }
+  .actions button.wide2 { flex-basis: 100%; margin-right: 0; margin-bottom: 0; }
   .actions button:active { background: #21262d; color: #e6edf3; }
   .row {
     display: flex; align-items: center; width: 100%;
@@ -221,6 +224,213 @@
     white-space: pre-wrap; word-break: break-all; color: #e6edf3;
     font: 12px ui-monospace, Menlo, monospace; -webkit-user-select: text; user-select: text;
   }
+
+  /* ---- Claude chat (page 2 for chat-UI sessions) ---- */
+  .badge {
+    flex-shrink: 0; padding: 1px 6px; border-radius: 5px; margin-left: 8px;
+    background: #2f6feb; color: #fff; font-size: 10.5px; font-weight: 800; letter-spacing: .05em;
+  }
+  #viewChat { flex: 1; min-height: 0; display: none; flex-direction: column; position: relative; }
+  #chatScroll {
+    flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 10px 12px 16px; overscroll-behavior: contain;
+  }
+  #chatEmpty { color: #6e7681; font-size: 14px; text-align: center; padding: 40px 20px; }
+  #toBottom {
+    position: absolute; right: 14px; bottom: 10px; z-index: 3; width: 38px; height: 38px;
+    border-radius: 50%; border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+    font-size: 18px; line-height: 1; box-shadow: 0 3px 10px rgba(0, 0, 0, .5);
+  }
+  .turn { margin-bottom: 14px; }
+  .ubub {
+    margin-left: auto; max-width: 88%; width: -webkit-fit-content; width: fit-content;
+    padding: 8px 12px; border-radius: 14px 14px 4px 14px;
+    background: #1c3a6e; border: 1px solid #2f5aa8; color: #e6edf3;
+    font-size: 15px; line-height: 1.4; white-space: pre-wrap; word-break: break-word;
+    margin-bottom: 8px; -webkit-user-select: text; user-select: text;
+  }
+  .ubub .cmd { font: 600 13px ui-monospace, Menlo, monospace; color: #79c0ff; }
+  .ubub .img { display: block; margin-top: 4px; font-size: 12px; color: #9fb4d6; }
+
+  .hrow { display: flex; align-items: stretch; margin-bottom: 6px; }
+  .hrow .mrow { flex: 1; min-width: 0; margin-bottom: 0; }
+  .hrow .mrow small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hrow .hterm svg { width: 20px; height: 20px; }
+  .hrow .hterm {
+    flex-shrink: 0; width: 46px; margin-left: 6px; border-radius: 10px; border: 1px solid #30363d;
+    background: #21262d; color: #c9d1d9; font-size: 18px;
+  }
+  .ubub .atts { display: flex; flex-wrap: wrap; justify-content: flex-end; margin: 0 -3px 6px; }
+  .ubub .th2 {
+    width: 72px; height: 72px; margin: 0 3px 6px; padding: 0; border-radius: 10px; overflow: hidden;
+    border: 1px solid #2f5aa8; background: #12274a; color: #9fb4d6; font-size: 22px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .ubub .th2 img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .ubub .fchip {
+    display: flex; align-items: center; margin: 0 3px 6px; padding: 6px 10px; border-radius: 10px;
+    border: 1px solid #2f5aa8; background: #12274a; font-size: 12.5px; max-width: 100%;
+  }
+  .ubub .fchip svg { width: 15px; height: 15px; margin-right: 6px; flex-shrink: 0; }
+  .ubub .fchip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #viewer {
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 30; background: rgba(0, 0, 0, .98);
+    display: flex; align-items: center; justify-content: center; overflow: auto; -webkit-overflow-scrolling: touch;
+  }
+  #viewer img { max-width: 100%; max-height: 100%; display: block; }
+  #viewer.zoom { display: block; }
+  #viewer.zoom img { max-width: none; max-height: none; }
+  #viewer .vx {
+    position: fixed; top: calc(10px + env(safe-area-inset-top)); right: 12px; width: 40px; height: 40px;
+    border-radius: 50%; border: none; background: rgba(40, 44, 52, .9); color: #fff; font-size: 22px; z-index: 31;
+  }
+  #viewer .vn { position: fixed; left: 0; right: 0; bottom: calc(14px + env(safe-area-inset-bottom)); text-align: center; color: #8d96a0; font-size: 12.5px; }
+  .div {
+    display: flex; align-items: center; margin: 4px 0; color: #8d96a0; font-size: 12px; font-weight: 600;
+  }
+  .div:before, .div:after { content: ""; flex: 1; height: 1px; background: #30363d; }
+  .div span { padding: 0 10px; }
+  .md { font-size: 15px; line-height: 1.5; word-break: break-word; -webkit-user-select: text; user-select: text; margin-bottom: 8px; }
+  .md p { margin: 0 0 8px; }
+  .md p:last-child, .md ul:last-child { margin-bottom: 0; }
+  .md ul, .md ol { margin: 0 0 8px; padding-left: 22px; }
+  .md li { margin-bottom: 3px; }
+  .md h4 { font-size: 15px; font-weight: 800; margin: 10px 0 4px; }
+  .md code {
+    font: 12.5px ui-monospace, Menlo, monospace; background: #21262d;
+    padding: 1px 5px; border-radius: 4px; color: #ffa657;
+  }
+  .md pre, .blk {
+    margin: 0 0 8px; padding: 9px 10px; border-radius: 8px; background: #010409; border: 1px solid #30363d;
+    font: 12px/1.45 ui-monospace, Menlo, monospace; color: #c9d1d9;
+    overflow-x: auto; -webkit-overflow-scrolling: touch; white-space: pre;
+    -webkit-user-select: text; user-select: text;
+  }
+  .md pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
+  .blk.wrap { white-space: pre-wrap; word-break: break-all; max-height: 260px; overflow-y: auto; }
+  .tool { margin: 0 0 8px; border: 1px solid #30363d; border-radius: 9px; background: #161b22; overflow: hidden; }
+  .tool.err { border-color: rgba(248, 81, 73, .55); }
+  .th { display: flex; align-items: center; padding: 8px 10px; cursor: pointer; min-height: 38px; }
+  .th > * + * { margin-left: 8px; }
+  .th .vb { font-weight: 700; font-size: 13.5px; flex-shrink: 0; }
+  .th .dt {
+    color: #8d96a0; font: 12px ui-monospace, Menlo, monospace; min-width: 0; flex: 1;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .th .ch { color: #6e7681; font-size: 12px; flex-shrink: 0; }
+  .tb { padding: 0 10px 8px; }
+  .tb .blk:last-child { margin-bottom: 0; }
+  .kids { margin: 0 0 6px 4px; padding-left: 9px; border-left: 2px solid #30363d; }
+  .df { white-space: pre; }
+  .df .a { color: #7ee787; background: rgba(46, 160, 67, .15); display: block; }
+  .df .d { color: #ffa198; background: rgba(248, 81, 73, .15); display: block; }
+  .df .h { color: #79c0ff; display: block; }
+  .df .c { display: block; }
+  .todo { display: flex; font-size: 13.5px; padding: 3px 0; }
+  .todo > b { width: 20px; flex-shrink: 0; font-weight: 700; }
+  .todo.completed { color: #8d96a0; text-decoration: line-through; }
+  .todo.in_progress { color: #e6edf3; font-weight: 600; }
+  .think { color: #8d96a0; font-size: 13px; font-style: italic; margin: 0 0 8px; }
+  .note { margin: 0 0 8px; padding: 7px 10px; border-radius: 8px; font-size: 13px; background: #161b22; border: 1px solid #30363d; color: #8d96a0; }
+  .note.error { background: #3d1d1d; border-color: rgba(248, 81, 73, .55); color: #ffb4ac; }
+  .tmeta { color: #6e7681; font-size: 11.5px; margin: -2px 0 6px; }
+
+  #pend { flex-shrink: 0; max-height: 52%; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .perm {
+    margin: 0 10px 8px; padding: 11px; border-radius: 12px;
+    background: #1b1a12; border: 1px solid #9e6a03;
+  }
+  .perm .pt { font-size: 14px; font-weight: 700; margin-bottom: 8px; }
+  .perm .pt small { font-weight: 400; color: #8d96a0; }
+  .perm .blk { max-height: 160px; overflow-y: auto; }
+  .perm .pq { margin-bottom: 10px; }
+  .perm .pq b { display: block; font-size: 13.5px; margin-bottom: 6px; }
+  .perm .pq small { color: #8d96a0; font-size: 11px; font-weight: 700; letter-spacing: .06em; display: block; margin-bottom: 3px; }
+  .perm .opt {
+    display: block; width: 100%; text-align: left; margin-bottom: 6px; padding: 9px 11px; border-radius: 9px;
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3; font-size: 14px; font-family: inherit;
+  }
+  .perm .opt small { display: block; margin: 2px 0 0; letter-spacing: 0; font-weight: 400; font-size: 12px; }
+  .perm .opt.on { background: #1c4f9c; border-color: #58a6ff; }
+  .perm .acts { display: flex; flex-wrap: wrap; margin-right: -6px; }
+  .perm .acts button {
+    flex: 1 1 40%; margin: 0 6px 6px 0; padding: 11px 8px; border-radius: 9px;
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3; font-size: 14px; font-weight: 600; font-family: inherit;
+  }
+  .perm .acts .yes { background: #238636; border-color: #2ea043; }
+  .perm .acts .no { color: #ffa198; }
+  .perm .acts button:disabled { opacity: .4; }
+  .perm .md.blk { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 14px; white-space: normal; max-height: 220px; }
+  .perm .why { margin-top: 2px; font-size: 16px; padding: 8px 10px; }
+  .ro { margin: 0 10px 8px; padding: 8px 10px; border-radius: 9px; background: #161b22; border: 1px solid #30363d; color: #8d96a0; font-size: 12.5px; }
+
+  #cerr { flex-shrink: 0; margin: 0 10px 6px; padding: 7px 10px; border-radius: 8px; background: #3d1d1d; border: 1px solid rgba(248, 81, 73, .55); color: #ffb4ac; font-size: 12.5px; }
+  #cbar { flex-shrink: 0; display: flex; align-items: center; padding: 4px 14px 2px; color: #6e7681; font-size: 11.5px; }
+  #cbar .st { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #composer { flex-shrink: 0; position: relative; padding: 4px 10px 8px; background: #0d1117; }
+  .card {
+    border: 1px solid #30363d; border-radius: 22px; background: #161b22; padding: 4px 8px 8px;
+  }
+  #composer.bypass .card { border-color: #9e6a03; }
+  #cin {
+    display: block; width: 100%; padding: 10px 6px 6px; border: none; outline: none; background: transparent;
+    color: #e6edf3; font-size: 16px; line-height: 22px; resize: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-height: 126px; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  }
+  #cin::placeholder { color: #6e7681; }
+  .tools { display: flex; align-items: center; }
+  .tools > * + * { margin-left: 8px; }
+  .tools .grow { flex: 1; }
+  .rb {
+    flex-shrink: 0; width: 38px; height: 38px; padding: 0; border-radius: 50%; border: none;
+    background: #262c34; color: #c9d1d9; display: flex; align-items: center; justify-content: center;
+  }
+  .rb svg { width: 19px; height: 19px; }
+  .rb:active { background: #30363d; }
+  .rb.warn { background: #3a2c0a; color: #e3b341; }
+  .rb.send { background: #262c34; color: #6e7681; }
+  .rb.send.on { background: #f0f3f6; color: #0d1117; }
+  .rb.send.stop { background: #f0f3f6; color: #0d1117; }
+  .mpill {
+    flex: 0 1 auto; min-width: 0; height: 38px; padding: 0 14px; border-radius: 19px; border: none;
+    background: #262c34; color: #e6edf3; font-size: 14.5px; font-weight: 600; font-family: inherit;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .mpill span { color: #8d96a0; font-weight: 500; margin-left: 5px; }
+  #chips { display: flex; flex-wrap: wrap; padding: 6px 2px 0; }
+  .chip {
+    display: flex; align-items: center; margin: 0 6px 6px 0; padding: 3px 4px 3px 3px; border-radius: 10px;
+    background: #262c34; border: 1px solid #30363d; font-size: 12.5px; max-width: 100%;
+  }
+  .chip img { width: 36px; height: 36px; object-fit: cover; border-radius: 7px; margin-right: 7px; }
+  .chip .fi { width: 36px; height: 36px; border-radius: 7px; margin-right: 7px; background: #161b22; display: flex; align-items: center; justify-content: center; color: #8d96a0; }
+  .chip .fi svg { width: 18px; height: 18px; }
+  .chip .nm { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chip .nm small { display: block; color: #8d96a0; font-size: 11px; }
+  .chip button { margin-left: 4px; width: 28px; height: 28px; border: none; background: none; color: #8d96a0; font-size: 18px; }
+  #menuShade { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 20; }
+  #plusMenu {
+    position: absolute; left: 14px; bottom: 100%; margin-bottom: -2px; z-index: 21; min-width: 220px;
+    background: #21262d; border: 1px solid #30363d; border-radius: 18px; padding: 8px 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .55);
+  }
+  #plusMenu button {
+    display: flex; align-items: center; width: 100%; padding: 11px 12px; border: none; background: none;
+    color: #e6edf3; font-size: 15.5px; font-family: inherit; text-align: left; border-radius: 10px;
+  }
+  #plusMenu button:active { background: #30363d; }
+  #plusMenu button svg { width: 20px; height: 20px; margin-right: 12px; flex-shrink: 0; }
+  #plusMenu button small { display: block; color: #8d96a0; font-size: 12.5px; margin-top: 1px; }
+  #plusMenu .msep { height: 1px; background: #30363d; margin: 6px 8px; }
+  .mrow {
+    display: block; width: 100%; text-align: left; margin-bottom: 6px; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3; font-size: 14.5px; font-family: inherit;
+  }
+  .mrow small { display: block; margin-top: 2px; color: #8d96a0; font-size: 12px; }
+  .mrow.on { border-color: #58a6ff; background: #17304f; }
+  .mrow.danger { color: #ffb4ac; }
+  .mrow.danger.on { border-color: #f85149; background: #3d1d1d; }
 </style>
 </head>
 <body>
@@ -228,7 +438,7 @@
     <button class="back" id="back">‹</button>
     <span class="conn" id="conn"></span>
     <span class="brand" id="brand">Playdown</span>
-    <span id="hdrSession"><span id="hdrDot" class="dot"></span><span class="nm" id="hdrName"></span></span>
+    <span id="hdrSession"><span id="hdrDot" class="dot"></span><span class="nm" id="hdrName"></span><span class="badge hide" id="hdrBadge">UI</span></span>
     <span class="count" id="count"></span>
   </header>
 
@@ -254,6 +464,39 @@
       <button data-seq="&#3;">^C</button>
       <button id="fontMinus">A−</button>
       <button id="fontPlus">A+</button>
+    </div>
+  </div>
+
+  <div id="viewChat">
+    <div id="chatScroll"><div id="chatEmpty">Loading…</div></div>
+    <button id="toBottom" class="hide" aria-label="Jump to latest">↓</button>
+    <div id="pend"></div>
+    <div id="cerr" class="hide"></div>
+    <div id="cbar"><span class="st" id="cst"></span></div>
+    <div id="composer">
+      <div class="card">
+        <div id="chips" class="hide"></div>
+        <textarea id="cin" rows="1" placeholder="Message Claude…" enterkeyhint="enter"></textarea>
+        <div class="tools">
+          <button id="plusBtn" class="rb" aria-label="Attach"></button>
+          <button id="modeBtn" class="rb" aria-label="Permission mode"></button>
+          <button id="modelBtn" class="mpill"></button>
+          <span class="grow"></span>
+          <button id="micBtn" class="rb" aria-label="Dictate"></button>
+          <button id="csend" class="rb send" aria-label="Send"></button>
+        </div>
+      </div>
+      <div id="menuShade" class="hide"></div>
+      <div id="plusMenu" class="hide">
+        <button id="mCam"></button>
+        <button id="mPhoto"></button>
+        <button id="mFile"></button>
+        <div class="msep"></div>
+        <button id="mMode"></button>
+      </div>
+      <input type="file" id="fCam" accept="image/*" capture="environment" class="hide" />
+      <input type="file" id="fPhoto" accept="image/*" multiple class="hide" />
+      <input type="file" id="fFile" multiple class="hide" />
     </div>
   </div>
 
@@ -383,10 +626,15 @@
     vvTimer = setTimeout(() => {
       const vv = window.visualViewport;
       if (vv) {
+        // Android Chrome pans the visual viewport to the focused input
+        // instead of resizing the page: follow where it is (top) and how
+        // tall it is, or the page hangs above the keyboard with a gap below.
+        document.body.style.top = Math.round(vv.offsetTop) + "px";
         document.body.style.height = Math.round(vv.height) + "px";
         window.scrollTo(0, 0);
       }
       refit();
+      if (view === "chat" && chat.stick) toBottom();
     }, 50);
   }
   if (window.visualViewport) {
@@ -749,6 +997,7 @@
     $("sheet").scrollTop = 0;
   }
   function closeSheet() {
+    histUi = null;
     $("sheet").classList.add("hide");
     $("sheetShade").classList.add("hide");
     if (rec) { try { rec.abort(); } catch (e) { /* already stopped */ } rec = null; }
@@ -994,6 +1243,765 @@
     placeFab();
   }
 
+
+  // ---- Claude chat view ----------------------------------------------------
+  // Playdown sends a small flat description (see BRIDGE_PROTOCOL.md, "Chat-UI
+  // sessions"); everything in it is text a model wrote, so it is only ever put
+  // in the page with textContent - never innerHTML.
+  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false };
+  let wantNewChat = false, knownIds = null, newTimer;
+  // Ask Playdown to open something and jump to the session that appears.
+  function expectNew(req) {
+    wantNewChat = true;
+    knownIds = sessions.map((x) => x.id);
+    clearTimeout(newTimer);
+    newTimer = setTimeout(() => { wantNewChat = false; knownIds = null; }, 20000);
+    ws.send(JSON.stringify(req));
+  }
+
+  function isUi(s) { return s && s.kind === "claude-ui"; }
+  function ce(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  // Markdown-lite: fenced code, headings, lists, pipe tables, `code`, **bold**.
+  function inline(parent, s) {
+    const parts = String(s).split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/);
+    for (const p of parts) {
+      if (!p) continue;
+      if (p.length > 2 && p.charAt(0) === "`") parent.appendChild(ce("code", "", p.slice(1, -1)));
+      else if (p.length > 4 && p.slice(0, 2) === "**") parent.appendChild(ce("b", "", p.slice(2, -2)));
+      else parent.appendChild(document.createTextNode(p));
+    }
+  }
+  function markdown(text) {
+    const root = ce("div", "md");
+    const lines = String(text).replace(/\r/g, "").split("\n");
+    let i = 0, para = [];
+    const flush = () => {
+      if (!para.length) return;
+      const p = ce("p");
+      inline(p, para.join("\n"));
+      root.appendChild(p);
+      para = [];
+    };
+    while (i < lines.length) {
+      const ln = lines[i];
+      if (/^\s*```/.test(ln)) {
+        flush();
+        const code = [];
+        i++;
+        while (i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i++]);
+        i++;
+        const pre = ce("pre");
+        pre.appendChild(ce("code", "", code.join("\n")));
+        root.appendChild(pre);
+      } else if (/^\s*\|/.test(ln)) {
+        flush();
+        const rows = [];
+        while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(lines[i++]);
+        root.appendChild(ce("pre", "", rows.join("\n")));
+      } else if (/^\s*([-*]|\d+[.)])\s+/.test(ln)) {
+        flush();
+        const ord = /^\s*\d/.test(ln);
+        const ul = ce(ord ? "ol" : "ul");
+        while (i < lines.length && /^\s*([-*]|\d+[.)])\s+/.test(lines[i])) {
+          const li = ce("li");
+          inline(li, lines[i].replace(/^\s*([-*]|\d+[.)])\s+/, ""));
+          ul.appendChild(li);
+          i++;
+        }
+        root.appendChild(ul);
+      } else if (/^#{1,6}\s/.test(ln)) {
+        flush();
+        const hd = ce("h4");
+        inline(hd, ln.replace(/^#{1,6}\s+/, ""));
+        root.appendChild(hd);
+        i++;
+      } else if (!ln.trim()) {
+        flush();
+        i++;
+      } else {
+        para.push(ln);
+        i++;
+      }
+    }
+    flush();
+    return root;
+  }
+
+  function diffBlock(lines) {
+    const pre = ce("div", "blk df");
+    for (const l of lines) {
+      const sign = l[0];
+      const d = ce("span", sign === "+" ? "a" : sign === "-" ? "d" : sign === "@" ? "h" : "c", (sign === "@" ? "" : sign === " " ? "  " : sign + " ") + l[1]);
+      pre.appendChild(d);
+    }
+    return pre;
+  }
+
+  function toolNode(t, key) {
+    const open = chat.opened.has(key) ? true : (chat.opened.has("!" + key) ? false : !!t.todos);
+    const box = ce("div", "tool" + (t.s === "err" ? " err" : ""));
+    const head = ce("div", "th");
+    head.appendChild(t.s === "run" ? ce("span", "spin") : ce("span", "dot " + (t.s === "err" ? "blocked" : "done")));
+    head.appendChild(ce("span", "vb", t.v || t.n));
+    if (t.d) head.appendChild(ce("span", "dt", t.d));
+    const hasBody = !!(t.cmd || t.out || t.diff || t.todos || t.plan || t.res || (t.kids && t.kids.length));
+    if (hasBody) head.appendChild(ce("span", "ch", open ? "▾" : "▸"));
+    box.appendChild(head);
+    if (hasBody && open) {
+      const body = ce("div", "tb");
+      if (t.cmd) body.appendChild(ce("div", "blk wrap", "$ " + t.cmd));
+      if (t.diff) body.appendChild(diffBlock(t.diff));
+      if (t.todos) {
+        for (const td of t.todos) {
+          const r = ce("div", "todo " + td[0]);
+          r.appendChild(ce("b", "", td[0] === "completed" ? "✓" : td[0] === "in_progress" ? "▸" : "○"));
+          r.appendChild(ce("span", "", td[1]));
+          body.appendChild(r);
+        }
+      }
+      if (t.plan) body.appendChild(markdown(t.plan));
+      if (t.kids && t.kids.length) {
+        const k = ce("div", "kids");
+        t.kids.forEach((c, i) => { const n = rowNode(c, key + "." + i); if (n) k.appendChild(n); });
+        body.appendChild(k);
+      }
+      if (t.res) body.appendChild(ce("div", "blk wrap", t.res));
+      if (t.out) body.appendChild(ce("div", "blk wrap", t.out));
+      box.appendChild(body);
+    }
+    if (hasBody) {
+      head.onclick = () => {
+        if (open) { chat.opened.delete(key); chat.opened.add("!" + key); }
+        else { chat.opened.add(key); chat.opened.delete("!" + key); }
+        renderTurnsFrom(0, true);
+      };
+    }
+    return box;
+  }
+
+  function rowNode(r, key) {
+    switch (r.t) {
+      case "text": return markdown(r.x);
+      case "think": return ce("div", "think", r.on ? "Thinking…" : (r.ms ? "Thought for " + Math.max(1, Math.round(r.ms / 1000)) + "s" : "Thought"));
+      case "note": return ce("div", "note" + (r.l === "error" ? " error" : ""), r.x);
+      case "compact": {
+        const d = ce("div", "div");
+        d.appendChild(ce("span", "", "Conversation compacted"));
+        return d;
+      }
+      case "tool": return toolNode(r, key);
+    }
+    return null;
+  }
+
+  function turnNode(t, idx) {
+    const box = ce("div", "turn");
+    if (t.u != null || t.c) {
+      const u = ce("div", "ubub");
+      // Pictures and files on the message: thumbnails that open full size.
+      const nPics = t.i || 0;
+      if (nPics || (t.fl && t.fl.length)) {
+        const at = ce("div", "atts");
+        for (let n = 0; n < nPics; n++) {
+          const b = ce("button", "th2");
+          const thumb = t.ims && t.ims[n];
+          if (thumb) { const im = ce("img"); im.src = thumb; im.alt = ""; b.appendChild(im); }
+          else b.textContent = "🖼";
+          b.setAttribute("aria-label", "Open picture");
+          b.onclick = () => openPic(t.k, n, thumb || "");
+          at.appendChild(b);
+        }
+        for (const name of t.fl || []) {
+          const f = ce("div", "fchip");
+          const ic = ce("span"); svg("doc", ic);
+          f.appendChild(ic.firstChild);
+          f.appendChild(ce("span", "", name));
+          at.appendChild(f);
+        }
+        u.appendChild(at);
+      }
+      if (t.c) u.appendChild(ce("span", "cmd", "/" + t.c + " "));
+      u.appendChild(document.createTextNode(t.c ? String(t.u || "").replace(new RegExp("^/" + t.c.replace(/[^\w-]/g, "") + "\\s*"), "") : t.u));
+      box.appendChild(u);
+    }
+    if (t.div != null) {
+      const d = ce("div", "div");
+      d.appendChild(ce("span", "", t.div));
+      box.appendChild(d);
+    } else {
+      (t.rows || []).forEach((r, i) => { const n = rowNode(r, idx + ":" + i); if (n) box.appendChild(n); });
+      if (t.d && t.ms) box.appendChild(ce("div", "tmeta", (t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms")));
+    }
+    return box;
+  }
+
+  function nearBottom() {
+    const s = $("chatScroll");
+    return s.scrollHeight - s.scrollTop - s.clientHeight < 90;
+  }
+  function toBottom() {
+    const s = $("chatScroll");
+    s.scrollTop = s.scrollHeight;
+    $("toBottom").classList.add("hide");
+  }
+
+  function renderTurnsFrom(from, force) {
+    const root = $("chatScroll");
+    const stick = chat.stick = force ? chat.stick : nearBottom();
+    const keepTop = root.scrollTop;
+    const e = $("chatEmpty");
+    if (e) e.className = chat.turns.length || !chat.seen ? "hide" : "";
+    if (!chat.turns.length && chat.seen) e.textContent = "Say something to Claude to begin.";
+    while (chat.nodes.length > from) root.removeChild(chat.nodes.pop());
+    for (let i = from; i < chat.turns.length; i++) {
+      const n = turnNode(chat.turns[i], chat.offset + i);
+      root.appendChild(n);
+      chat.nodes.push(n);
+    }
+    if (stick) toBottom();
+    else {
+      root.scrollTop = keepTop;
+      $("toBottom").classList.remove("hide");
+    }
+  }
+
+  // ---- permission cards ----
+  const picks = {}; // `${req}:${qIndex}` -> [labels]
+  let pendSig = "";
+  function sendUi(obj) {
+    if (VIEW_ONLY || !online() || !chat.id) return;
+    obj.id = chat.id;
+    ws.send(JSON.stringify(obj));
+  }
+  function permNode(p) {
+    const box = ce("div", "perm");
+    const ro = VIEW_ONLY;
+    if (p.q) {
+      box.appendChild(ce("div", "pt", "Claude has a question"));
+      p.q.forEach((q, qi) => {
+        const k = p.r + ":" + qi;
+        const wrap = ce("div", "pq");
+        if (q.h) wrap.appendChild(ce("small", "", q.h.toUpperCase()));
+        wrap.appendChild(ce("b", "", q.q));
+        for (const o of q.o) {
+          const b = ce("button", "opt" + ((picks[k] || []).indexOf(o.l) >= 0 ? " on" : ""), o.l);
+          if (o.d) b.appendChild(ce("small", "", o.d));
+          if (!ro) b.onclick = () => {
+            const cur = picks[k] || [];
+            picks[k] = q.m ? (cur.indexOf(o.l) >= 0 ? cur.filter((x) => x !== o.l) : cur.concat([o.l])) : [o.l];
+            drawPending(true);
+          };
+          wrap.appendChild(b);
+        }
+        box.appendChild(wrap);
+      });
+      if (!ro) {
+        const done = p.q.every((q, qi) => (picks[p.r + ":" + qi] || []).length);
+        const acts = ce("div", "acts");
+        const go = ce("button", "yes", "Submit answers");
+        go.disabled = !done;
+        go.onclick = () => {
+          const answers = {};
+          p.q.forEach((q, qi) => { answers[q.q] = (picks[p.r + ":" + qi] || []).join(", "); });
+          sendUi({ op: "ui_allow", req: p.r, answers });
+        };
+        acts.appendChild(go);
+        const no = ce("button", "no", "Skip");
+        no.onclick = () => sendUi({ op: "ui_deny", req: p.r });
+        acts.appendChild(no);
+        box.appendChild(acts);
+      }
+      return box;
+    }
+    if (p.plan != null) {
+      box.appendChild(ce("div", "pt", "Ready to code? Claude's plan:"));
+      const pl = markdown(p.plan);
+      pl.className += " blk wrap";
+            box.appendChild(pl);
+      if (!ro) {
+        const acts = ce("div", "acts");
+        const a = ce("button", "yes", "Yes, auto-accept edits");
+        a.onclick = () => sendUi({ op: "ui_allow", req: p.r, mode: "acceptEdits" });
+        const b = ce("button", "", "Yes, ask before each edit");
+        b.onclick = () => sendUi({ op: "ui_allow", req: p.r, mode: "default" });
+        const c = ce("button", "no", "No, keep planning");
+        c.onclick = () => sendUi({ op: "ui_deny", req: p.r });
+        acts.appendChild(a); acts.appendChild(b); acts.appendChild(c);
+        box.appendChild(acts);
+      }
+      return box;
+    }
+    const t = ce("div", "pt");
+    t.appendChild(document.createTextNode("Allow " + (p.v || p.n) + "?"));
+    if (p.d && !p.cmd) t.appendChild(ce("small", "", " " + p.d));
+    box.appendChild(t);
+    if (p.cmd) box.appendChild(ce("div", "blk wrap", "$ " + p.cmd));
+    if (p.diff) box.appendChild(diffBlock(p.diff));
+    if (ro) { box.appendChild(ce("div", "note", "View only: answer on the computer.")); return box; }
+    const why = ce("input", "field why");
+    why.placeholder = "Reason, if No (optional)";
+    const acts = ce("div", "acts");
+    const yes = ce("button", "yes", "Yes");
+    yes.onclick = () => sendUi({ op: "ui_allow", req: p.r });
+    acts.appendChild(yes);
+    if (p.always) {
+      const lbl = "Yes, " + p.always;
+      const al = ce("button", "", lbl.length > 90 ? lbl.slice(0, 89) + "…" : lbl);
+      al.onclick = () => sendUi({ op: "ui_allow", req: p.r, always: true });
+      acts.appendChild(al);
+    }
+    const no = ce("button", "no", "No");
+    no.onclick = () => sendUi({ op: "ui_deny", req: p.r, message: why.value });
+    acts.appendChild(no);
+    box.appendChild(acts);
+    box.appendChild(why);
+    return box;
+  }
+  function drawPending(force) {
+    const sig = JSON.stringify(chat.pending);
+    if (!force && sig === pendSig) return;
+    pendSig = sig;
+    const root = $("pend");
+    // keep what the user is typing in a "why" box across redraws
+    const keep = root.querySelector(".why");
+    const typed = keep ? keep.value : "";
+    root.innerHTML = "";
+    for (const p of chat.pending) root.appendChild(permNode(p));
+    const w = root.querySelector(".why");
+    if (w && typed) w.value = typed;
+    if (chat.stick) toBottom();
+  }
+
+  // ---- composer, mode and model sheets ----
+  function modeInfo(v) {
+    const ms = (chat.meta && chat.meta.modes) || [];
+    return ms.find((m) => m[0] === v) || [v, v, "", false];
+  }
+  // Static icon markup (ours, never from the session).
+  const CI = {
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    cam: '<path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
+    photo: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 18l5-5 4 4 3-3 4 4"/>',
+    file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 17v-6M9.5 13.5L12 11l2.5 2.5"/>',
+    doc: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+    up: '<path d="M12 19V6M6 11l6-6 6 6"/>',
+    stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/>',
+    term: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10l3 2.5L7 15M12 15h5"/>',
+    shield: '<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',
+    edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+    plan: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6l1 1 1.6-1.8M4 12l1 1 1.6-1.8M4 18l1 1 1.6-1.8"/>',
+    bolt: '<path d="M13 3L5 13h6l-1 8 8-10h-6z"/>',
+    warn: '<path d="M12 4L2.5 20h19z"/><path d="M12 10v4.5M12 17.2v.1"/>',
+  };
+  const MODE_ICON = { default: "shield", acceptEdits: "edit", plan: "plan", auto: "bolt", bypassPermissions: "warn" };
+  function svg(name, into) {
+    into.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + CI[name] + "</svg>";
+  }
+  let flashTimer;
+  function flash(msg) {
+    $("cst").textContent = msg;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(drawBar, 3500);
+  }
+  function drawBar() {
+    const m = chat.meta;
+    $("composer").className = m && m.mode === "bypassPermissions" ? "bypass" : "";
+    const sub = [];
+    if (m) {
+      if (m.cwd) sub.push(m.cwd.split("/").filter(Boolean).pop() || m.cwd);
+      if (m.tok) sub.push((m.tok >= 1000 ? (m.tok / 1000).toFixed(1) + "k" : m.tok) + " tokens");
+      if (m.cost) sub.push("$" + m.cost.toFixed(2));
+    }
+    $("cst").textContent = m ? (m.starting ? "Starting Claude…" : m.busy ? "Working…" : sub.join(" · ")) : "";
+    const err = $("cerr");
+    if (m && m.err) { err.textContent = m.err; err.className = ""; } else err.className = "hide";
+    if (!m) return;
+    const mb = $("modeBtn");
+    svg(MODE_ICON[m.mode] || "shield", mb);
+    mb.className = "rb" + (m.mode === "bypassPermissions" ? " warn" : "");
+    mb.title = modeInfo(m.mode)[1];
+    const mp = $("modelBtn");
+    mp.textContent = m.modelName || "Model";
+    const eff = m.ultra ? "Ultracode" : (m.effort ? m.effort.charAt(0).toUpperCase() + m.effort.slice(1) : "");
+    if (eff) mp.appendChild(ce("span", "", eff));
+    const send = $("csend");
+    const hasText = !!$("cin").value.trim() || chat.files.length > 0;
+    // While Claude works, the button is Stop unless something is typed.
+    if (m.busy && !hasText) { svg("stop", send); send.className = "rb send stop"; send.disabled = false; }
+    else { svg("up", send); send.className = "rb send" + (hasText ? " on" : ""); send.disabled = !hasText; }
+  }
+
+  function openModes() {
+    const m = chat.meta;
+    if (!m) return;
+    const kids = [];
+    for (const mo of m.modes) {
+      const b = ce("button", "mrow" + (mo[3] ? " danger" : "") + (mo[0] === m.mode ? " on" : ""), (mo[0] === m.mode ? "✓ " : "") + mo[1]);
+      b.appendChild(ce("small", "", mo[2]));
+      b.onclick = () => {
+        if (mo[0] === m.mode) return closeSheet();
+        if (mo[3] && !confirm("Bypass permissions lets Claude run any command and edit any file without asking. Use it?")) return;
+        sendUi({ op: "ui_mode", mode: mo[0] });
+        closeSheet();
+      };
+      if (VIEW_ONLY) b.disabled = true;
+      kids.push(b);
+    }
+    openSheet("Mode", kids);
+  }
+
+  function openModels() {
+    const m = chat.meta;
+    if (!m) return;
+    const kids = [];
+    const addModels = (list) => {
+      for (const c of list) {
+        const on = m.model && (m.model === c.v || (c.v === "default" && !m.model));
+        const b = ce("button", "mrow" + (on ? " on" : ""), (on ? "✓ " : "") + c.t);
+        if (c.s) b.appendChild(ce("small", "", c.s));
+        b.onclick = () => { sendUi({ op: "ui_model", model: c.v }); closeSheet(); };
+        if (VIEW_ONLY) b.disabled = true;
+        kids.push(b);
+      }
+    };
+    addModels(m.models.filter((c) => !c.e));
+    const old = m.models.filter((c) => c.e);
+    if (old.length) { kids.push(ce("div", "h", "EARLIER VERSIONS")); addModels(old); }
+    kids.push(ce("div", "h", "EFFORT" + (m.busy ? " (wait until Claude is idle)" : "")));
+    const seg = ce("div", "seg");
+    const lv = m.levels.concat([["auto", "Auto"]]);
+    for (const l of lv) {
+      const b = ce("button", (l[0] === "auto" ? !m.effort : m.effort === l[0]) ? "on" : "", l[1]);
+      b.disabled = VIEW_ONLY || m.busy;
+      b.onclick = () => { sendUi({ op: "ui_effort", level: l[0] }); closeSheet(); };
+      seg.appendChild(b);
+    }
+    kids.push(seg);
+    if (m.ultraOk) {
+      const u = ce("button", "mrow" + (m.ultra ? " on" : ""), (m.ultra ? "✓ " : "") + "Ultracode " + (m.ultra ? "on" : "off"));
+      u.appendChild(ce("small", "", "Tap to turn " + (m.ultra ? "off" : "on")));
+      u.disabled = VIEW_ONLY || m.busy;
+      u.onclick = () => { sendUi({ op: "ui_effort", level: "ultracode", on: !m.ultra }); closeSheet(); };
+      kids.push(u);
+    }
+    openSheet("Model", kids);
+  }
+
+  function sendChat() {
+    const ta = $("cin");
+    const text = ta.value.trim();
+    const busy = chat.meta && chat.meta.busy;
+    if (!text && !chat.files.length) {
+      if (busy) sendUi({ op: "ui_interrupt" });
+      return;
+    }
+    if (!online()) { flash("Not connected: your message was kept."); return; }
+    sendUi({
+      op: "ui_send", text,
+      files: chat.files.map((f) => ({ name: f.name, mime: f.mime, data: f.data })),
+    });
+    ta.value = "";
+    chat.files = [];
+    drawChips();
+    growInput();
+    chat.stick = true;
+    drawBar();
+  }
+  // Grows with the text up to 5 lines, then scrolls inside the box.
+  function growInput() {
+    const ta = $("cin");
+    ta.style.height = "auto";
+    ta.style.height = Math.min(126, ta.scrollHeight) + "px";
+  }
+
+  // ---- attachments: images are shrunk here, other files go as they are ----
+  const MAX_FILE = 5 * 1024 * 1024, MAX_ATTACH = 6, MAX_TOTAL = 12 * 1024 * 1024, MAX_SIDE = 1600;
+  chat.files = [];
+  function fileSize(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB"; }
+  function drawChips() {
+    const box = $("chips");
+    box.innerHTML = "";
+    chat.files.forEach((f, i) => {
+      const c = ce("div", "chip");
+      if (f.url) { const im = ce("img"); im.src = f.url; im.alt = ""; c.appendChild(im); }
+      else { const fi = ce("span", "fi"); svg("doc", fi); c.appendChild(fi); }
+      const nm = ce("span", "nm", f.name);
+      nm.appendChild(ce("small", "", fileSize(f.size)));
+      c.appendChild(nm);
+      const x = ce("button", "", "×");
+      x.setAttribute("aria-label", "Remove");
+      x.onclick = () => { chat.files.splice(i, 1); drawChips(); drawBar(); };
+      c.appendChild(x);
+      box.appendChild(c);
+    });
+    box.className = chat.files.length ? "" : "hide";
+  }
+  function total() { return chat.files.reduce((n, f) => n + f.data.length, 0); }
+  function keep(f) {
+    if (chat.files.length >= MAX_ATTACH) return flash("At most " + MAX_ATTACH + " attachments.");
+    if (total() + f.data.length > MAX_TOTAL) return flash("Too much to send at once.");
+    chat.files.push(f);
+    drawChips();
+    drawBar();
+  }
+  function readB64(file, cb) {
+    const r = new FileReader();
+    r.onload = () => { const u = String(r.result); cb(u.slice(u.indexOf(",") + 1), u); };
+    r.onerror = () => flash("Could not read " + file.name);
+    r.readAsDataURL(file);
+  }
+  function addImage(file) {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(img.naturalWidth * k));
+      cv.height = Math.max(1, Math.round(img.naturalHeight * k));
+      const cx = cv.getContext("2d");
+      cx.fillStyle = "#fff"; // a transparent PNG would turn black as JPEG
+      cx.fillRect(0, 0, cv.width, cv.height);
+      cx.drawImage(img, 0, 0, cv.width, cv.height);
+      URL.revokeObjectURL(url);
+      const data = cv.toDataURL("image/jpeg", 0.85);
+      const b64 = data.slice(data.indexOf(",") + 1);
+      keep({ name: (file.name || "photo").replace(/\.[^.]*$/, "") + ".jpg", mime: "image/jpeg", data: b64, url: data, size: Math.round(b64.length * 0.75) });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      // A format this browser can't draw (HEIC...): send it untouched as a file.
+      addPlain(file);
+    };
+    img.src = url;
+  }
+  function addPlain(file) {
+    if (file.size > MAX_FILE) return flash(file.name + " is over " + fileSize(MAX_FILE) + ".");
+    readB64(file, (b64) => keep({ name: file.name || "file", mime: file.type || "application/octet-stream", data: b64, url: "", size: file.size }));
+  }
+  function addFiles(list) {
+    for (const f of Array.prototype.slice.call(list || [])) {
+      if (/^image\//.test(f.type)) addImage(f); else addPlain(f);
+    }
+  }
+
+  // ---- "+" menu ----
+  function closeMenu() { $("plusMenu").classList.add("hide"); $("menuShade").classList.add("hide"); }
+  function openMenu() {
+    const m = chat.meta;
+    const item = (id, ic, label, sub) => {
+      const b = $(id);
+      b.innerHTML = "";
+      const i = ce("span"); svg(ic, i);
+      b.appendChild(i.firstChild);
+      const t = ce("span", "", label);
+      if (sub) t.appendChild(ce("small", "", sub));
+      b.appendChild(t);
+    };
+    item("mCam", "cam", "Camera");
+    item("mPhoto", "photo", "Photos");
+    item("mFile", "file", "Files");
+    item("mMode", MODE_ICON[m && m.mode] || "shield", "Permission", m ? modeInfo(m.mode)[1] : "");
+    $("plusMenu").classList.remove("hide");
+    $("menuShade").classList.remove("hide");
+  }
+
+  // ---- dictation: the browser's speech API needs https; otherwise point at the keyboard mic ----
+  let dictating = null;
+  function dictate() {
+    const ta = $("cin");
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!(SR && window.isSecureContext)) {
+      ta.focus();
+      return flash("Use the microphone on your keyboard to dictate.");
+    }
+    if (dictating) { dictating.stop(); return; }
+    const before = ta.value ? ta.value.replace(/\s*$/, " ") : "";
+    const r = (dictating = new SR());
+    r.lang = navigator.language || "en-US";
+    r.interimResults = true;
+    r.onresult = (e) => {
+      let said = "";
+      for (let i = 0; i < e.results.length; i++) said += e.results[i][0].transcript;
+      ta.value = before + said;
+      growInput(); drawBar();
+    };
+    r.onerror = (e) => flash("Voice stopped (" + e.error + ").");
+    r.onend = () => { if (dictating === r) dictating = null; $("micBtn").className = "rb"; };
+    r.start();
+    $("micBtn").className = "rb warn";
+  }
+
+
+  // ---- a picture from the chat, full size ----
+  const pic = { k: null, n: 0 };
+  function closePic() {
+    const v = $("viewer");
+    if (v) v.parentNode.removeChild(v);
+    pic.k = null;
+  }
+  function openPic(k, n, thumb) {
+    closePic();
+    pic.k = k; pic.n = n;
+    const v = ce("div");
+    v.id = "viewer";
+    const im = ce("img");
+    im.alt = "";
+    if (thumb) im.src = thumb;
+    const note = ce("div", "vn", "Loading the full picture…");
+    const x = ce("button", "vx", "×");
+    x.setAttribute("aria-label", "Close");
+    x.onclick = (e) => { e.stopPropagation(); closePic(); };
+    im.onclick = (e) => { e.stopPropagation(); if (im.getAttribute("data-full")) v.classList.toggle("zoom"); };
+    v.onclick = closePic;
+    v.appendChild(im); v.appendChild(note); v.appendChild(x);
+    $("viewChat").appendChild(v);
+    if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_pic", id: chat.id, k, n }));
+  }
+  function onPic(ev) {
+    if (ev.id !== chat.id || ev.k !== pic.k || ev.n !== pic.n || !$("viewer")) return;
+    const im = $("viewer").querySelector("img");
+    im.src = "data:" + ev.mime + ";base64," + ev.data;
+    im.setAttribute("data-full", "1");
+    const note = $("viewer").querySelector(".vn");
+    note.textContent = "Tap the picture to zoom";
+  }
+
+  function onUi(ev) {
+    if (ev.id !== chat.id) return;
+    const first = !chat.seen;
+    chat.seen = true;
+    // Playdown sends the turns that changed, from index `from` on.
+    const from = Math.max(0, Math.min(ev.from || 0, chat.turns.length));
+    chat.offset = ev.offset || 0;
+    chat.turns = chat.turns.slice(0, from).concat(ev.turns || []);
+    chat.meta = ev.meta || chat.meta;
+    chat.pending = ev.pending || [];
+    // Decide "following the bottom" before anything resizes the scroll area.
+    chat.stick = first || nearBottom();
+    drawPending(false);
+    drawBar();
+    renderTurnsFrom(from, true);
+    renderHeader();
+    if (chat.stick) requestAnimationFrame(toBottom); // after the layout settles
+  }
+
+  function openChat(id) {
+    view = "chat";
+    $("viewList").style.display = "none";
+    $("viewTerm").style.display = "none";
+    $("viewChat").style.display = "flex";
+    if (chat.id !== id) {
+      chat.id = id; chat.turns = []; chat.nodes = []; chat.meta = null; chat.pending = []; chat.offset = 0;
+      chat.seen = false; chat.opened = new Set(); pendSig = "";
+      chat.files = []; drawChips();
+      const root = $("chatScroll");
+      root.innerHTML = "";
+      const e = ce("div", "");
+      e.id = "chatEmpty";
+      e.textContent = "Loading…";
+      root.appendChild(e);
+      $("pend").innerHTML = "";
+    }
+    current = id;
+    $("composer").style.display = VIEW_ONLY ? "none" : "block";
+    renderHeader();
+    if (online()) ws.send(JSON.stringify({ op: "ui_attach", id }));
+  }
+  function leaveChat() {
+    closePic();
+    if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_detach", id: chat.id }));
+    chat.id = null;
+    $("viewChat").style.display = "none";
+    $("cin").blur();
+  }
+
+  function initChat() {
+    svg("plus", $("plusBtn"));
+    svg("mic", $("micBtn"));
+    svg("up", $("csend"));
+    $("csend").addEventListener("click", sendChat);
+    $("cin").addEventListener("input", () => { growInput(); drawBar(); });
+    $("plusBtn").addEventListener("click", openMenu);
+    $("menuShade").addEventListener("click", closeMenu);
+    $("mCam").addEventListener("click", () => { closeMenu(); $("fCam").click(); });
+    $("mPhoto").addEventListener("click", () => { closeMenu(); $("fPhoto").click(); });
+    $("mFile").addEventListener("click", () => { closeMenu(); $("fFile").click(); });
+    $("mMode").addEventListener("click", () => { closeMenu(); openModes(); });
+    for (const id of ["fCam", "fPhoto", "fFile"]) {
+      $(id).addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
+    }
+    $("modeBtn").addEventListener("click", openModes);
+    $("modelBtn").addEventListener("click", openModels);
+    $("micBtn").addEventListener("click", dictate);
+    $("toBottom").addEventListener("click", () => { chat.stick = true; toBottom(); });
+    $("chatScroll").addEventListener("scroll", () => { if (nearBottom()) $("toBottom").classList.add("hide"); });
+  }
+
+
+  // ---- resume a past Claude session ----
+  let histUi = null, histData = null, histTimer;
+  function ago(sec) {
+    const d = Math.max(0, Date.now() / 1000 - sec);
+    if (d < 90) return "just now";
+    if (d < 5400) return Math.round(d / 60) + " min ago";
+    if (d < 129600) return Math.round(d / 3600) + " h ago";
+    return Math.round(d / 86400) + " d ago";
+  }
+  function openHistory() {
+    histData = null;
+    const q = ce("input", "field");
+    q.placeholder = "Search past sessions";
+    q.style.marginBottom = "10px";
+    const list = ce("div");
+    histUi = { q, list };
+    q.oninput = drawHistory;
+    openSheet("Resume a Claude session", [q, list]);
+    drawHistory();
+    ws.send(JSON.stringify({ op: "ui_history" }));
+    clearTimeout(histTimer);
+    histTimer = setTimeout(() => {
+      if (!histData && histUi) histUi.list.textContent = "No answer. Is Playdown open on a folder?";
+    }, 8000);
+  }
+  function drawHistory() {
+    if (!histUi) return;
+    const list = histUi.list;
+    list.innerHTML = "";
+    if (!histData) { list.appendChild(ce("div", "note", "Loading…")); return; }
+    const folder = (histData.cwd || "").split("/").filter(Boolean).pop() || histData.cwd;
+    list.appendChild(ce("div", "note", "In " + folder + ". Tap to open as chat."));
+    const needle = histUi.q.value.trim().toLowerCase();
+    const items = histData.sessions.filter((h) => !needle || (h.t + " " + h.p).toLowerCase().indexOf(needle) >= 0);
+    if (!items.length) list.appendChild(ce("div", "note", needle ? "Nothing matches." : "No past sessions in this folder."));
+    for (const h of items) {
+      const row = ce("div", "hrow");
+      const b = ce("button", "mrow" + (h.rid ? " on" : ""), h.t || "(untitled)");
+      const sub = (h.rid ? "Open now · " : "") + ago(h.m) + (h.p ? " · " + h.p : "");
+      b.appendChild(ce("small", "", sub));
+      b.onclick = () => resumeSession(h, false);
+      row.appendChild(b);
+      const t = ce("button", "hterm");
+      svg("term", t);
+      t.title = "Open in a terminal";
+      t.setAttribute("aria-label", "Open in a terminal");
+      t.onclick = () => resumeSession(h, true);
+      row.appendChild(t);
+      list.appendChild(row);
+    }
+  }
+  function resumeSession(h, inTerminal) {
+    closeSheet();
+    if (h.rid && !inTerminal) return openChat(h.rid); // already open on the computer
+    expectNew({ op: "ui_open", resume: h.id, title: h.t, terminal: !!inTerminal });
+  }
+
   function name(s) { return s.custom || s.title || s.label; }
 
   const STATUS_SECTIONS = [
@@ -1028,6 +2036,15 @@
       };
       mk("+ agent", true);
       mk("+ terminal", false);
+      const c = document.createElement("button");
+      c.textContent = "+ Claude chat";
+      c.onclick = () => expectNew({ op: "ui_open" });
+      acts.appendChild(c);
+      const r = document.createElement("button");
+      r.className = "wide2";
+      r.textContent = "↺ Resume a Claude session";
+      r.onclick = openHistory;
+      acts.appendChild(r);
       root.appendChild(acts);
     }
     if (!sessions.length) {
@@ -1035,7 +2052,7 @@
       d.className = "empty";
       d.textContent = expired
         ? "This link has expired - Playdown starts a new one each run. Scan the QR again in Playdown → Settings → Remote."
-        : online() ? "No terminal sessions in Playdown." : "Connecting…";
+        : online() ? "No sessions in Playdown." : "Connecting…";
       root.appendChild(d);
       return;
     }
@@ -1058,6 +2075,7 @@
         const nm = document.createElement("div");
         nm.className = "nm";
         nm.textContent = name(s);
+        if (isUi(s)) nm.appendChild(ce("span", "badge", "UI"));
         meta.appendChild(nm);
         if (s.label && s.label !== name(s)) {
           const sub = document.createElement("div");
@@ -1078,7 +2096,7 @@
           };
           b.appendChild(x);
         }
-        b.onclick = () => openSession(s.id);
+        b.onclick = () => (isUi(s) ? openChat(s.id) : openSession(s.id));
         box.appendChild(b);
       }
       root.appendChild(box);
@@ -1090,7 +2108,7 @@
   }
 
   function renderHeader() {
-    const inTerm = view === "term";
+    const inTerm = view === "term" || view === "chat";
     $("back").style.display = inTerm ? "block" : "none";
     $("brand").style.display = inTerm ? "none" : "inline";
     $("hdrSession").style.display = inTerm ? "inline-flex" : "none";
@@ -1099,6 +2117,7 @@
       const s = sessions.find((x) => x.id === current);
       $("hdrName").textContent = s ? name(s) : "";
       $("hdrDot").className = s && s.status === "working" ? "spin" : "dot " + (s ? s.status : "");
+      $("hdrBadge").className = "badge" + (s && isUi(s) ? "" : " hide");
     }
   }
 
@@ -1130,6 +2149,7 @@
   }
 
   function goBack() {
+    if (view === "chat") leaveChat();
     view = "list";
     $("viewTerm").style.display = "none";
     $("viewList").style.display = "block";
@@ -1143,7 +2163,11 @@
   function connect() {
     let opened = false;
     ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${token}`);
-    ws.onopen = () => { opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" })); };
+    ws.onopen = () => {
+      opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
+      // A dropped connection forgets what we watched: ask for the whole chat again.
+      if (view === "chat" && chat.id) ws.send(JSON.stringify({ op: "ui_attach", id: chat.id }));
+    };
     ws.onclose = async () => {
       $("conn").classList.remove("up");
       // Refused before it ever opened: either the server is down (keep
@@ -1165,10 +2189,22 @@
         if (current && !sessions.some((s) => s.id === current)) {
           current = null;
           if (term) term.reset();
-          if (view === "term") goBack();
+          if (view === "term" || view === "chat") goBack();
+        }
+        // "+ Claude chat": open the session Playdown just made.
+        if (wantNewChat && knownIds) {
+          const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0)[0];
+          if (fresh) { wantNewChat = false; knownIds = null; if (isUi(fresh)) openChat(fresh.id); else openSession(fresh.id); }
         }
         if (view === "list") renderList();
         renderHeader();
+      } else if (ev.ev === "ui") {
+        onUi(ev);
+      } else if (ev.ev === "ui_pic") {
+        onPic(ev);
+      } else if (ev.ev === "ui_history") {
+        histData = ev;
+        drawHistory();
       } else if ((ev.ev === "scrollback" || ev.ev === "output") && ev.id === current && term) {
         term.write(b64ToBytes(ev.data));
       }
@@ -1179,7 +2215,7 @@
     expired = true;
     sessions = [];
     current = null;
-    if (view === "term") goBack();
+    if (view === "term" || view === "chat") goBack();
     else renderList();
     renderHeader();
   }
@@ -1192,6 +2228,7 @@
   $("err").addEventListener("click", () => $("err").classList.add("hide"));
   initKeybar();
   initQuick();
+  initChat();
   renderList();
   renderHeader();
   connect();

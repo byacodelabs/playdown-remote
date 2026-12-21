@@ -22,6 +22,10 @@ pub struct Hub {
     /// Devices currently on the web UI, reported to Playdown so it can show
     /// (and drop) what is attached.
     pub viewers: AtomicU32,
+    /// How many phones watch each chat-UI session. Playdown is told to start
+    /// (and, when the last phone leaves, stop) building updates for it, and the
+    /// watches are renewed if the bridge connection restarts.
+    pub(crate) ui_watch: Mutex<std::collections::HashMap<String, u32>>,
 }
 
 impl Hub {
@@ -33,6 +37,42 @@ impl Hub {
             .to_bridge
             .try_send(format!("{{\"op\":\"status\",\"viewers\":{n}}}"));
     }
+
+    /// A phone opened chat-UI session `id`. Always re-asked, so a second phone
+    /// gets the whole conversation, not just what changes next.
+    pub fn ui_attach(&self, id: &str) {
+        *self.ui_watch.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+        let _ = self.to_bridge.try_send(ui_op("ui_attach", id));
+    }
+
+    /// A phone left (or closed the page on) `id`.
+    pub fn ui_detach(&self, id: &str) {
+        let last = {
+            let mut w = self.ui_watch.lock().unwrap();
+            match w.get_mut(id) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                Some(_) => {
+                    w.remove(id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if last {
+            let _ = self.to_bridge.try_send(ui_op("ui_detach", id));
+        }
+    }
+
+    fn watched_ui(&self) -> Vec<String> {
+        self.ui_watch.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+fn ui_op(op: &str, id: &str) -> String {
+    serde_json::json!({ "op": op, "id": id }).to_string()
 }
 
 pub fn start(socket_path: String) -> Arc<Hub> {
@@ -43,6 +83,7 @@ pub fn start(socket_path: String) -> Arc<Hub> {
         last_sessions: Mutex::new(None),
         connected: Mutex::new(false),
         viewers: AtomicU32::new(0),
+        ui_watch: Mutex::new(Default::default()),
     });
 
     let hub2 = hub.clone();
@@ -56,12 +97,16 @@ pub fn start(socket_path: String) -> Arc<Hub> {
                     // Introduce ourselves so Playdown's Settings can name this
                     // connection, and re-report viewers after a reconnect.
                     let hello = format!(
-                        "{{\"op\":\"hello\",\"v\":1,\"name\":\"playdown-remote\",\"version\":\"{}\",\"pid\":{}}}",
+                        "{{\"op\":\"hello\",\"v\":1,\"name\":\"playdown-remote\",\"version\":\"{}\",\"pid\":{},\"caps\":[\"claude-ui\"]}}",
                         env!("CARGO_PKG_VERSION"),
                         std::process::id()
                     );
                     let _ = write.write_all(format!("{hello}\n").as_bytes()).await;
                     hub2.report_viewers();
+                    // Playdown restarted: phones that were watching a chat need it re-asked.
+                    for id in hub2.watched_ui() {
+                        let _ = write.write_all(format!("{}\n", ui_op("ui_attach", &id)).as_bytes()).await;
+                    }
                     let mut lines = BufReader::new(read_half).lines();
                     loop {
                         tokio::select! {
@@ -105,4 +150,38 @@ pub fn start(socket_path: String) -> Arc<Hub> {
     });
 
     hub
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hub() -> (Arc<Hub>, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel(16);
+        let h = Arc::new(Hub {
+            to_bridge: tx,
+            events: broadcast::channel(4).0,
+            last_sessions: Mutex::new(None),
+            connected: Mutex::new(false),
+            viewers: AtomicU32::new(0),
+            ui_watch: Mutex::new(Default::default()),
+        });
+        (h, rx)
+    }
+
+    #[test]
+    fn playdown_stops_building_updates_only_when_the_last_phone_leaves() {
+        let (h, mut rx) = hub();
+        h.ui_attach("s1"); // phone A
+        h.ui_attach("s1"); // phone B: asked again, so B gets the whole chat
+        assert_eq!(rx.try_recv().unwrap(), ui_op("ui_attach", "s1"));
+        assert_eq!(rx.try_recv().unwrap(), ui_op("ui_attach", "s1"));
+        h.ui_detach("s1"); // A leaves, B still watching
+        assert!(rx.try_recv().is_err());
+        h.ui_detach("s1");
+        assert_eq!(rx.try_recv().unwrap(), ui_op("ui_detach", "s1"));
+        h.ui_detach("s1"); // nobody left: nothing to say
+        assert!(rx.try_recv().is_err());
+        assert!(h.watched_ui().is_empty());
+    }
 }

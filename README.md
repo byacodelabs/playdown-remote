@@ -9,6 +9,11 @@ any plain TUI, unmodified.
 - 📱 **Web terminal** — every Playdown session as a tab, with the same agent
   status at a glance (working / blocked / done), live output, full input
   (approve a Claude Code permission from your couch, or `vim` a file).
+- 💬 **Claude chat sessions** — a Playdown tab that runs as a chat view
+  (badge **UI**) shows up on the phone as a chat too: read the conversation,
+  send messages, answer permission and question cards, stop a turn, and
+  change the mode, model and effort. Needs a Playdown that has Claude chat
+  sessions; older versions just keep showing terminals.
 - ⚡ **Direct connection, no relay** — your phone talks straight to your
   laptop over LAN or [Tailscale](https://tailscale.com). Keystroke latency is
   your network RTT, nothing more.
@@ -67,6 +72,39 @@ USAGE: playdown-remote [OPTIONS]
   `esbuild --target=safari12 --minify` so older Safari can parse them. Safari
   12 can't report the keyboard's size, so there the page scrolls up while
   the keyboard is open instead of shrinking to fit above it.
+
+## Claude chat on the phone
+
+A session marked **UI** opens as a chat instead of a terminal:
+
+- **Conversation**: your messages, Claude's replies (basic Markdown), and tool
+  cards you can tap open (commands and their output, diffs, to-do lists,
+  subagents nested inside their parent).
+- **Needs you**: a permission card (Yes, Yes and don't ask again, or No with
+  an optional reason), a question card, or a plan to approve. The session
+  shows up under **NEEDS YOU** in the list, like a blocked terminal.
+- **Composer**: **↑** sends, **■** stops the turn while Claude is working.
+  The pills above it switch the permission mode (the red **Bypass** asks
+  first) and the model, effort and Ultracode.
+- **Photos and files**: the **+** button adds a photo (camera or gallery) or
+  any file. Photos are shrunk on the phone and go to Claude as images; other
+  files (up to 5 MB each, 6 per message) are saved in a private temp folder
+  on the computer and their path is added to the message, so Claude can read
+  them. In default mode Claude asks before reading a file outside the project.
+- **Resume a Claude session**: the button in the list shows the past Claude
+  sessions of the folder Playdown has open (search, newest first). Tap one to
+  continue it as a chat, or the terminal button to resume it in a terminal.
+  A session that is already open just opens.
+- Pictures and files on a message show as thumbnails and chips; tap a
+  picture to see it full size (a screen-sized copy is fetched when you tap).
+- **+ Claude chat** in the list starts a new chat session on the computer.
+  Chat sessions run on the computer only, and are not shown in Telegram.
+- **`--view-only`**: you can read the chat but not send, answer or change
+  anything.
+
+All of the text comes from a model, so the page only ever shows it as text.
+Playdown builds the chat for the phone only while a phone has it open. The
+details are in Playdown's `BRIDGE_PROTOCOL.md` ("Chat-UI sessions").
 
 ## Telegram bot (optional)
 
