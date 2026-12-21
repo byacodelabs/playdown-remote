@@ -377,6 +377,7 @@
   .wf .pz.done { color: #8d96a0; }
   .wf .pz.now { color: #58a6ff; border-color: #58a6ff; background: rgba(56, 139, 253, .12); }
   .wf .pz.failed { color: #ff7b72; border-color: rgba(248, 81, 73, .55); }
+  .wf .pz.stopped { color: #8d96a0; }
   .wf .pz.skipped { text-decoration: line-through; opacity: .7; }
   .wf .wag { border-top: 1px solid #30363d; }
   .wf .wmore, .wf .wall { display: block; background: none; border: none; color: #58a6ff; font-size: 13px; font-family: inherit; padding: 8px 10px 8px 28px; }
@@ -385,20 +386,20 @@
   .wf .ar { display: flex; align-items: flex-start; padding: 8px 10px; cursor: pointer; }
   .wf .ar > .spin, .wf .ar > .dot { margin-top: 4px; }
   .wf .ar .nm { flex: 1; min-width: 0; margin-left: 9px; }
-  .wf .ar .lb { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+  .wf .ar .lb { font-size: 13.5px; font-weight: 600; word-break: break-word; overflow-wrap: anywhere; }
   .wf .ar .ty { display: inline-block; margin-left: 6px; font: 11px ui-monospace, Menlo, monospace; color: #8d96a0; border: 1px solid #30363d; border-radius: 4px; padding: 0 4px; vertical-align: 1px; }
   .wf .ar .ln { display: block; font-size: 12.5px; color: #8d96a0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
   .wf .ln.bad { color: #ff7b72; }
   .wf .ar .num { flex-shrink: 0; margin-left: 8px; color: #6e7681; font-size: 11.5px; white-space: nowrap; padding-top: 2px; }
   .wf .ast { padding: 0 10px 9px 28px; font-size: 12.5px; color: #8d96a0; }
-  .wf .ast .ln { white-space: normal; overflow-wrap: anywhere; margin-bottom: 3px; }
-  .wf .stp { position: relative; padding: 2px 0 2px 12px; overflow-wrap: anywhere; }
+  .wf .ast .ln { white-space: normal; word-break: break-word; overflow-wrap: anywhere; margin-bottom: 3px; }
+  .wf .stp { position: relative; padding: 2px 0 2px 12px; word-break: break-word; overflow-wrap: anywhere; }
   .wf .stp:before { content: ""; position: absolute; left: 2px; top: 9px; width: 4px; height: 4px; border-radius: 50%; background: #6e7681; }
   .wf .stp.now { color: #e6edf3; }
   .wf .stp.now:before { background: #58a6ff; }
   .wf .wlist { max-height: 190px; overflow-y: auto; -webkit-overflow-scrolling: touch; margin: 2px 0 0; padding: 5px 8px 5px 30px; border: 1px solid #30363d; border-radius: 7px; background: #010409; font-size: 12px; }
-  .wf .wlist li { overflow-wrap: anywhere; padding: 1px 0; }
-  .wf .wft { border-top: 1px solid #30363d; padding: 7px 10px; font-size: 12px; color: #6e7681; overflow-wrap: anywhere; }
+  .wf .wlist li { word-break: break-word; overflow-wrap: anywhere; padding: 1px 0; }
+  .wf .wft { border-top: 1px solid #30363d; padding: 7px 10px; font-size: 12px; color: #6e7681; word-break: break-word; overflow-wrap: anywhere; }
   #wfpill { flex-shrink: 0; display: flex; justify-content: center; padding: 4px 10px 0; }
   #wfpill button {
     display: flex; align-items: center; max-width: 100%; padding: 6px 13px; border-radius: 16px; border: 1px solid #30363d;
@@ -410,7 +411,7 @@
   .wsh-ag { display: flex; align-items: flex-start; width: 100%; padding: 7px 4px 7px 10px; border: none; background: none; color: #e6edf3; font-family: inherit; text-align: left; }
   .wsh-ag .spin { margin-top: 4px; }
   .wsh-ag div { margin-left: 9px; min-width: 0; flex: 1; }
-  .wsh-ag b { display: block; font-size: 14px; overflow-wrap: anywhere; }
+  .wsh-ag b { display: block; font-size: 14px; word-break: break-word; overflow-wrap: anywhere; }
   .wsh-ag small { display: block; color: #8d96a0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .note.error { background: #3d1d1d; border-color: rgba(248, 81, 73, .55); color: #ffb4ac; }
   .tmeta { color: #6e7681; font-size: 11.5px; margin: -2px 0 6px; }
@@ -1402,7 +1403,7 @@
   // Playdown sends a small flat description (see BRIDGE_PROTOCOL.md, "Chat-UI
   // sessions"); everything in it is text a model wrote, so it is only ever put
   // in the page with textContent - never innerHTML.
-  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false, steps: {} };
+  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false, steps: {}, asked: {}, starts: {}, rx: 0 };
   let wantNewChat = false, wantUi = true, knownIds = null, newTimer;
   // Ask Playdown to open something and jump to the session that appears.
   function expectNew(req) {
@@ -1581,6 +1582,14 @@
     return m < 60 ? m + "m" : Math.floor(m / 60) + "h " + (m % 60) + "m";
   }
   function fmtTok(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1000 ? Math.round(n / 1000) + "k" : String(n); }
+  // Playdown sends how long something has been running (`el`), not when it started: the
+  // phone's clock may differ. The start on this clock is worked out when a snapshot arrives;
+  // `el` comes in steps of 5 s, so the smallest estimate (taken just after a step) is the best.
+  function startOf(key, el) {
+    if (!el) return 0;
+    const e = chat.rx - el, p = chat.starts[key];
+    return (chat.starts[key] = p == null ? e : Math.min(p, e));
+  }
   // Durations of what still runs tick on the phone: data-t0 (start) + data-pre (the fixed part).
   function timed(tag, cls, pre, t0, ms) {
     const n = ce(tag, cls);
@@ -1605,6 +1614,8 @@
   }
   function wfNode(t, key) {
     const w = t.wf;
+    w.ph = w.ph || [];
+    w.ag = w.ag || [];
     const running = w.st === "running";
     const open = isOpen(key, true);
     const box = ce("div", "tool wf" + (w.st === "failed" ? " err" : ""));
@@ -1632,7 +1643,7 @@
       const cur = w.cur >= 0 ? w.ph[w.cur] : null;
       line.appendChild(wfRing(cur && cur[1] === "now" ? "run" : cur && cur[1] === "failed" ? "err" : cur ? "ok" : ""));
       const tx = ce("span", "tx");
-      tx.appendChild(ce("b", "", "Phase " + (w.cur + 1) + " of " + w.ph.length));
+      tx.appendChild(ce("b", "", w.cur >= 0 ? "Phase " + (w.cur + 1) + " of " + w.ph.length : w.ph.length + " phase" + (w.ph.length === 1 ? "" : "s")));
       tx.appendChild(document.createTextNode((cur ? " · " + cur[0] : "") + (w.nx ? " · next: " + w.nx : "")));
       line.appendChild(tx);
       const ch = ce("span", "");
@@ -1644,7 +1655,7 @@
         const row = ce("div", "wps");
         w.ph.forEach((p, i) => {
           if (i) row.appendChild(ce("i", "", "→"));
-          row.appendChild(ce("span", "pz " + p[1], (p[1] === "done" ? "✓ " : p[1] === "now" ? "● " : p[1] === "failed" ? "✕ " : "") + p[0]));
+          row.appendChild(ce("span", "pz " + p[1], (p[1] === "done" ? "✓ " : p[1] === "now" ? "● " : p[1] === "failed" ? "✕ " : p[1] === "stopped" ? "■ " : "") + p[0]));
         });
         ph.appendChild(row);
       }
@@ -1656,12 +1667,12 @@
       const ek = "ea:" + key;
       const every = isOpen(ek, false) || w.ag.length <= 4;
       const shown = every ? w.ag : w.ag.slice(-3);
-      const hidden = w.ag.length - shown.length + (every ? 0 : w.more || 0);
+      const hidden = w.ag.length - shown.length;
       if (hidden > 0) {
         const b = ce("button", "wmore", "Show " + hidden + " earlier agent" + (hidden === 1 ? "" : "s"));
         b.onclick = () => { flip(ek, false); renderTurnsFrom(0, true); };
         list.appendChild(b);
-      } else if (every && w.more) list.appendChild(ce("div", "wft", w.more + " older agents not shown"));
+      } else if (every && w.more) list.appendChild(ce("div", "wft", w.more + " older agent" + (w.more === 1 ? "" : "s") + " not shown"));
       shown.forEach((a) => list.appendChild(agentNode(t, key, a, running && a.s === "run" && live.length <= 2)));
       box.appendChild(list);
     } else if (running) box.appendChild(ce("div", "wdo", "Starting agents…"));
@@ -1675,10 +1686,11 @@
     if (bad) bits.push(bad + " failed");
     if (w.tu) bits.push(w.tu + " tool uses");
     if (w.tk) bits.push(fmtTok(w.tk) + " tokens");
-    box.appendChild(timed("div", "wft", bits.join(" · "), w.t0, w.ms));
+    box.appendChild(timed("div", "wft", bits.join(" · "), startOf("w:" + t.id, w.el), w.ms));
     return box;
   }
   function agentNode(t, key, a, dflt) {
+    a.st = a.st || [];
     const ak = "ag:" + key + ":" + (a.aid || a.l);
     const open = isOpen(ak, dflt);
     const box = ce("div", "ag");
@@ -1692,7 +1704,7 @@
     const nums = [];
     if (a.tc) nums.push(a.tc + " tool" + (a.tc === 1 ? "" : "s"));
     if (a.tk) nums.push(fmtTok(a.tk) + " tok");
-    row.appendChild(timed("span", "num", nums.join(" · "), a.t0, a.ms));
+    row.appendChild(timed("span", "num", nums.join(" · "), startOf("a:" + t.id + ":" + (a.aid || a.l), a.el), a.ms));
     row.onclick = () => { flip(ak, open); renderTurnsFrom(0, true); };
     box.appendChild(row);
     if (!open) return box;
@@ -1707,18 +1719,24 @@
       const showing = isOpen(lk, false);
       const b = ce("button", "wall", showing ? "Hide steps" : "Show all " + (a.tc || "") + " steps");
       b.onclick = () => {
+        if (!showing && !(online() && chat.id)) { flash("Not connected to Playdown"); return; }
+        if (!showing) delete chat.asked[sk];
         flip(lk, showing);
-        if (!showing && online() && chat.id) ws.send(JSON.stringify({ op: "ui_steps", id: chat.id, tool: t.id, agent: a.aid }));
         renderTurnsFrom(0, true);
       };
       st.appendChild(b);
       if (showing) {
+        // An open list asks for the steps (again) while it has none, or the agent has moved on since.
+        if (!all || (a.s === "run" && all.tc !== a.tc)) askSteps(t, a, sk);
         const ol = ce("ol", "wlist");
         if (all) {
           ol.start = Math.max(1, all.count - all.steps.length + 1);
           all.steps.forEach((x) => ol.appendChild(ce("li", "", x)));
           if (!all.steps.length) ol.appendChild(ce("li", "", "No steps recorded."));
-        } else ol.appendChild(ce("li", "", "Loading…"));
+        } else {
+          const q = chat.asked[sk];
+          ol.appendChild(ce("li", "", q && q.n >= 3 && !online() ? "Could not load the steps." : q && q.n >= 3 ? "Could not load the steps. Close the list and open it again." : "Loading…"));
+        }
         st.appendChild(ol);
         // Opens at the newest step; after that it keeps where the user scrolled to.
         const pos = listPos[lk];
@@ -1731,9 +1749,19 @@
     return box;
   }
   const listPos = {};
+  // Ask Playdown for every step of an agent. A lost answer is asked for again (at most 3 times).
+  function askSteps(t, a, sk) {
+    if (!online() || !chat.id) return;
+    const q = chat.asked[sk] || { t: 0, n: 0, tc: 0 };
+    if (Date.now() - q.t < 4000 || q.n >= 3) return;
+    chat.asked[sk] = { t: Date.now(), n: q.n + 1, tc: a.tc };
+    ws.send(JSON.stringify({ op: "ui_steps", id: chat.id, tool: t.id, agent: a.aid }));
+    setTimeout(() => { if (!chat.steps[sk] && chat.asked[sk]) renderTurnsFrom(0, false); }, 4500);
+  }
   function onSteps(ev) {
     if (ev.id !== chat.id) return;
-    chat.steps[ev.tool + ":" + ev.agent] = { count: ev.count || 0, steps: ev.steps || [] };
+    const sk = ev.tool + ":" + ev.agent;
+    chat.steps[sk] = { count: ev.count || 0, steps: ev.steps || [], tc: (chat.asked[sk] || {}).tc };
     renderTurnsFrom(0, false);
   }
   // The pill above the composer while workflows run; tap for every agent.
@@ -1742,7 +1770,7 @@
     const wfs = (chat.meta && chat.meta.wfs) || [];
     if (!wfs.length) { el.className = "hide"; el.innerHTML = ""; if (wfSheetOpen) closeSheet(); return; }
     let n = 0;
-    wfs.forEach((w) => { n += w.ag.length; });
+    wfs.forEach((w) => { n += (w.ag || []).length; });
     el.className = "";
     el.innerHTML = "";
     const b = ce("button", "");
@@ -1753,6 +1781,17 @@
     // An open "Running agents" sheet follows along (only when something changed: keeps its scroll).
     if (wfSheetOpen && JSON.stringify(wfs) !== wfSheetSig) openWfSheet();
   }
+  // Scroll `el` to the top, just under your pinned message (which covers the top once
+  // something of yours is above it).
+  function jumpTo(el) {
+    if (!el) return;
+    const root = $("chatScroll");
+    el.scrollIntoView({ block: "start" });
+    updatePin();
+    const row = $("pinRow");
+    if (row.className !== "hide") root.scrollTop -= row.offsetHeight - 8;
+    schedulePin();
+  }
   let wfSheetOpen = false, wfSheetSig = "";
   function openWfSheet() {
     const wfs = (chat.meta && chat.meta.wfs) || [];
@@ -1762,8 +1801,7 @@
     wfs.forEach((w) => {
       const jump = () => {
         closeSheet();
-        const el = document.getElementById("wf-" + w.id);
-        if (el) el.scrollIntoView({ block: "start" });
+        jumpTo(document.getElementById("wf-" + w.id));
       };
       const h = ce("button", "wsh-wf", w.nm);
       h.appendChild(ce("span", "", w.ag.length + " active"));
@@ -2294,6 +2332,7 @@
 
   function onUi(ev) {
     if (ev.id !== chat.id) return;
+    chat.rx = Date.now();
     // Playdown sends the turns that changed, from index `from` on, in a window
     // that starts at turn `offset`. A change only fits the turns held here if
     // nothing was missed since: before the whole chat arrived, after updates
@@ -2302,6 +2341,7 @@
     if (ev.from > 0 && (chat.wait || off !== chat.offset || ev.from > chat.turns.length)) {
       if (!chat.wait && online()) {
         chat.wait = true;
+        chat.asked = {};
         ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); // the whole chat again
       }
       return;
@@ -2333,7 +2373,9 @@
     $("viewChat").style.display = "flex";
     if (chat.id !== id) {
       chat.id = id; chat.turns = []; chat.nodes = []; chat.meta = null; chat.pending = []; chat.offset = 0;
-      chat.seen = false; chat.wait = true; chat.opened = new Set(); chat.steps = {}; pendSig = "";
+      chat.seen = false; chat.wait = true; chat.opened = new Set(); chat.steps = {}; chat.asked = {}; chat.starts = {}; pendSig = "";
+      drawWfPill();
+      $("pinRow").className = "hide";
       chat.files = []; drawChips();
       $("cin").value = drafts[id] || "";
       delete drafts[id];
@@ -2610,7 +2652,7 @@
     ws.onopen = () => {
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
-      if (view === "chat" && chat.id) { chat.wait = true; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
+      if (view === "chat" && chat.id) { chat.wait = true; chat.asked = {}; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
     };
     ws.onclose = async () => {
       $("conn").classList.remove("up");
