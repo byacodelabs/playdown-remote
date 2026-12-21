@@ -58,6 +58,12 @@ USAGE: playdown-remote [OPTIONS]
 - **Voice** opens a text box for the mic key on your phone keyboard. The
   browser's own speech recognition only works over https, so on this plain
   http page it is offered only when the browser allows it.
+- **Paste**: hold your finger still on the terminal for half a second and tap
+  **Paste**, or tap **paste** on the key bar. Over https the clipboard goes in
+  directly. On this plain http page a browser may not read the clipboard, so
+  a box opens instead: hold in it, tap your phone's own Paste, and the text
+  goes to the terminal at once, without Enter. In a chat session the message
+  box is a normal text box, so holding in it gives the phone's Paste as usual.
 - **Links**: the terminal is drawn on a canvas, so plain text URLs can't be
   tapped. Links lists the URLs in recent output as real links, re-joins URLs
   the agent wrapped across lines, and points `localhost` links at your

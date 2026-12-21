@@ -161,7 +161,13 @@ async fn client(socket: WebSocket, st: AppState) {
                     Ok(line) => {
                         if tx.send_text(line).await.is_err() { break; }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    // This phone fell behind and missed some updates: the
+                    // chats it watches are sent whole again.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        for id in &watching.1 {
+                            st.hub.ui_reask(id);
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -179,8 +185,8 @@ async fn client(socket: WebSocket, st: AppState) {
                             if watching.1.insert(id.to_string()) {
                                 st.hub.ui_attach(id);
                             } else {
-                                // Reopened (or a second tab): ask for the whole chat again.
-                                let _ = st.hub.to_bridge.send(serde_json::json!({ "op": "ui_attach", "id": id }).to_string()).await;
+                                // Reopened, or out of step: ask for the whole chat again.
+                                st.hub.ui_reask(id);
                             }
                         }
                     }

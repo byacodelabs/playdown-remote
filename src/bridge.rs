@@ -4,11 +4,12 @@
 //! on a broadcast channel; lines TO Playdown funnel through an mpsc queue.
 //! Reconnects with backoff if Playdown restarts.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 
 pub struct Hub {
     /// JSON lines to forward to Playdown (input/attach/sessions requests).
@@ -22,10 +23,24 @@ pub struct Hub {
     /// Devices currently on the web UI, reported to Playdown so it can show
     /// (and drop) what is attached.
     pub viewers: AtomicU32,
-    /// How many phones watch each chat-UI session. Playdown is told to start
-    /// (and, when the last phone leaves, stop) building updates for it, and the
-    /// watches are renewed if the bridge connection restarts.
-    pub(crate) ui_watch: Mutex<std::collections::HashMap<String, u32>>,
+    /// Which chat-UI sessions phones watch. Playdown builds updates only for
+    /// those: the bridge task tells it when a session gains its first phone,
+    /// loses its last one, or a phone needs the whole chat again.
+    pub(crate) ui: Mutex<UiWatches>,
+    /// Wakes the bridge task when `ui` changed.
+    pub(crate) ui_changed: Notify,
+}
+
+/// What the phones want from Playdown's chat-UI sessions. This is the state,
+/// not a queue of requests: the bridge task compares it with what Playdown was
+/// told on the current connection and sends the difference, so a busy queue
+/// cannot drop a request and requests cannot arrive in the wrong order.
+#[derive(Default)]
+pub(crate) struct UiWatches {
+    /// How many phones watch each session.
+    count: HashMap<String, u32>,
+    /// Sessions a phone needs whole: just opened, or it fell behind.
+    reask: HashSet<String>,
 }
 
 impl Hub {
@@ -41,33 +56,67 @@ impl Hub {
     /// A phone opened chat-UI session `id`. Always re-asked, so a second phone
     /// gets the whole conversation, not just what changes next.
     pub fn ui_attach(&self, id: &str) {
-        *self.ui_watch.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
-        let _ = self.to_bridge.try_send(ui_op("ui_attach", id));
+        {
+            let mut w = self.ui.lock().unwrap();
+            *w.count.entry(id.to_string()).or_insert(0) += 1;
+            w.reask.insert(id.to_string());
+        }
+        self.ui_changed.notify_one();
+    }
+
+    /// A phone that already watches `id` needs the whole chat again (it
+    /// reopened it, or it fell behind on updates).
+    pub fn ui_reask(&self, id: &str) {
+        {
+            let mut w = self.ui.lock().unwrap();
+            if !w.count.contains_key(id) {
+                return;
+            }
+            w.reask.insert(id.to_string());
+        }
+        self.ui_changed.notify_one();
     }
 
     /// A phone left (or closed the page on) `id`.
     pub fn ui_detach(&self, id: &str) {
-        let last = {
-            let mut w = self.ui_watch.lock().unwrap();
-            match w.get_mut(id) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
-                    false
-                }
+        {
+            let mut w = self.ui.lock().unwrap();
+            match w.count.get_mut(id) {
+                Some(n) if *n > 1 => *n -= 1,
                 Some(_) => {
-                    w.remove(id);
-                    true
+                    w.count.remove(id);
+                    w.reask.remove(id);
                 }
-                None => false,
+                None => return,
             }
-        };
-        if last {
-            let _ = self.to_bridge.try_send(ui_op("ui_detach", id));
         }
+        self.ui_changed.notify_one();
     }
 
-    fn watched_ui(&self) -> Vec<String> {
-        self.ui_watch.lock().unwrap().keys().cloned().collect()
+    /// The lines that bring Playdown in step with the phones, given what it was
+    /// told on this connection (`told`, updated): stop the sessions nobody
+    /// watches now, then start the new ones and resend the ones asked again.
+    fn ui_sync(&self, told: &mut HashSet<String>) -> String {
+        let mut guard = self.ui.lock().unwrap();
+        let w = &mut *guard;
+        let mut out = String::new();
+        told.retain(|id| {
+            let keep = w.count.contains_key(id);
+            if !keep {
+                out.push_str(&ui_op("ui_detach", id));
+                out.push('\n');
+            }
+            keep
+        });
+        for id in w.count.keys() {
+            let new = told.insert(id.clone());
+            if new || w.reask.contains(id) {
+                out.push_str(&ui_op("ui_attach", id));
+                out.push('\n');
+            }
+        }
+        w.reask.clear();
+        out
     }
 }
 
@@ -83,7 +132,8 @@ pub fn start(socket_path: String) -> Arc<Hub> {
         last_sessions: Mutex::new(None),
         connected: Mutex::new(false),
         viewers: AtomicU32::new(0),
-        ui_watch: Mutex::new(Default::default()),
+        ui: Mutex::new(Default::default()),
+        ui_changed: Notify::new(),
     });
 
     let hub2 = hub.clone();
@@ -103,10 +153,11 @@ pub fn start(socket_path: String) -> Arc<Hub> {
                     );
                     let _ = write.write_all(format!("{hello}\n").as_bytes()).await;
                     hub2.report_viewers();
-                    // Playdown restarted: phones that were watching a chat need it re-asked.
-                    for id in hub2.watched_ui() {
-                        let _ = write.write_all(format!("{}\n", ui_op("ui_attach", &id)).as_bytes()).await;
-                    }
+                    // A new connection knows nothing: every watched chat is
+                    // asked for again (Playdown restarted, or the bridge was off).
+                    let mut told = HashSet::new();
+                    let ui = hub2.ui_sync(&mut told);
+                    let _ = write.write_all(ui.as_bytes()).await;
                     let mut lines = BufReader::new(read_half).lines();
                     loop {
                         tokio::select! {
@@ -138,6 +189,12 @@ pub fn start(socket_path: String) -> Arc<Hub> {
                                     break;
                                 }
                             }
+                            _ = hub2.ui_changed.notified() => {
+                                let ui = hub2.ui_sync(&mut told);
+                                if !ui.is_empty() && write.write_all(ui.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     *hub2.connected.lock().unwrap() = false;
@@ -156,32 +213,71 @@ pub fn start(socket_path: String) -> Arc<Hub> {
 mod tests {
     use super::*;
 
-    fn hub() -> (Arc<Hub>, mpsc::Receiver<String>) {
-        let (tx, rx) = mpsc::channel(16);
-        let h = Arc::new(Hub {
-            to_bridge: tx,
+    fn hub() -> Hub {
+        Hub {
+            to_bridge: mpsc::channel(1).0,
             events: broadcast::channel(4).0,
             last_sessions: Mutex::new(None),
             connected: Mutex::new(false),
             viewers: AtomicU32::new(0),
-            ui_watch: Mutex::new(Default::default()),
-        });
-        (h, rx)
+            ui: Mutex::new(Default::default()),
+            ui_changed: Notify::new(),
+        }
+    }
+
+    fn lines(ops: &[(&str, &str)]) -> String {
+        ops.iter().map(|(op, id)| ui_op(op, id) + "\n").collect()
     }
 
     #[test]
     fn playdown_stops_building_updates_only_when_the_last_phone_leaves() {
-        let (h, mut rx) = hub();
+        let h = hub();
+        let mut told = HashSet::new();
         h.ui_attach("s1"); // phone A
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
         h.ui_attach("s1"); // phone B: asked again, so B gets the whole chat
-        assert_eq!(rx.try_recv().unwrap(), ui_op("ui_attach", "s1"));
-        assert_eq!(rx.try_recv().unwrap(), ui_op("ui_attach", "s1"));
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+        assert_eq!(h.ui_sync(&mut told), "", "nothing changed: nothing to say");
         h.ui_detach("s1"); // A leaves, B still watching
-        assert!(rx.try_recv().is_err());
+        assert_eq!(h.ui_sync(&mut told), "");
         h.ui_detach("s1");
-        assert_eq!(rx.try_recv().unwrap(), ui_op("ui_detach", "s1"));
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_detach", "s1")]));
         h.ui_detach("s1"); // nobody left: nothing to say
-        assert!(rx.try_recv().is_err());
-        assert!(h.watched_ui().is_empty());
+        assert_eq!(h.ui_sync(&mut told), "");
+        assert!(told.is_empty());
+    }
+
+    #[test]
+    fn a_phone_that_fell_behind_gets_the_whole_chat_again() {
+        let h = hub();
+        let mut told = HashSet::new();
+        h.ui_reask("s1"); // not watched: ignored
+        h.ui_attach("s1");
+        h.ui_sync(&mut told);
+        h.ui_reask("s1");
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+    }
+
+    #[test]
+    fn leaving_and_reopening_before_the_bridge_runs_still_ends_watched() {
+        // The old queue could deliver these as attach, then detach: Playdown
+        // would stop updating a chat a phone is looking at.
+        let h = hub();
+        let mut told = HashSet::new();
+        h.ui_attach("s1");
+        h.ui_sync(&mut told);
+        h.ui_detach("s1"); // phone B leaves...
+        h.ui_attach("s1"); // ...as phone A opens it
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+        assert!(told.contains("s1"));
+    }
+
+    #[test]
+    fn a_new_bridge_connection_is_told_every_watched_chat() {
+        let h = hub();
+        h.ui_attach("s1");
+        h.ui_sync(&mut HashSet::new());
+        let mut fresh = HashSet::new(); // Playdown restarted
+        assert_eq!(h.ui_sync(&mut fresh), lines(&[("ui_attach", "s1")]));
     }
 }

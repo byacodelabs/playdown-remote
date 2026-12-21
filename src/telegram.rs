@@ -503,7 +503,8 @@ mod tests {
             )),
             connected: Mutex::new(true),
             viewers: AtomicU32::new(0),
-            ui_watch: Mutex::new(Default::default()),
+            ui: Default::default(),
+            ui_changed: Default::default(),
         });
         let mut parser = vt100::Parser::new(VT_ROWS, VT_COLS, 0);
         parser.process(screen_bytes);

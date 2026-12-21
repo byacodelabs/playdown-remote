@@ -114,6 +114,13 @@
 
   /* ---- quick actions: floating button, its radial menu, bottom sheets ---- */
   .hide { display: none !important; }
+  #pasteTip {
+    position: absolute; z-index: 5; padding: 9px 18px; border-radius: 10px;
+    border: 1px solid #30363d; background: #21262d; color: #e6edf3;
+    font-size: 15px; font-family: inherit; box-shadow: 0 6px 18px rgba(0, 0, 0, .55);
+    touch-action: manipulation;
+  }
+  #pasteTip:active { background: #30363d; }
   #err {
     padding: 8px 12px; flex-shrink: 0; cursor: pointer;
     background: #3d1d1d; border-bottom: 1px solid #f85149; color: #ffb4ac; font-size: 12.5px;
@@ -449,6 +456,7 @@
   <div id="viewTerm">
     <main>
       <div id="term"></div>
+      <button id="pasteTip" class="hide">Paste</button>
       <div id="radial" class="hide"><div id="radialHint"></div></div>
       <button id="fab" class="hide" aria-label="Quick actions"></button>
     </main>
@@ -462,6 +470,7 @@
       <button data-seq="&#27;[C">→</button>
       <button data-seq="&#13;">↵</button>
       <button data-seq="&#3;">^C</button>
+      <button id="pasteKey">paste</button>
       <button id="fontMinus">A−</button>
       <button id="fontPlus">A+</button>
     </div>
@@ -626,12 +635,15 @@
     vvTimer = setTimeout(() => {
       const vv = window.visualViewport;
       if (vv) {
-        // Android Chrome pans the visual viewport to the focused input
-        // instead of resizing the page: follow where it is (top) and how
-        // tall it is, or the page hangs above the keyboard with a gap below.
+        // Undo the page scroll first, then follow what is left: Android
+        // Chrome pans the visual viewport to the focused input instead of
+        // resizing the page, so track where it is (top) and how tall it is,
+        // or the page hangs above the keyboard with a gap below. Read before
+        // the reset, the offset could include a scroll the reset just undid
+        // and push the bottom of the page under the keyboard.
+        window.scrollTo(0, 0);
         document.body.style.top = Math.round(vv.offsetTop) + "px";
         document.body.style.height = Math.round(vv.height) + "px";
-        window.scrollTo(0, 0);
       }
       refit();
       if (view === "chat" && chat.stick) toBottom();
@@ -758,6 +770,7 @@
     const el = $("term");
     let lastY = null, lastT = 0, lastX = 0, acc = 0, velocity = 0, glide = 0;
     let startX = 0, startY = 0, startT = 0, moved = false;
+    let hold = 0, held = false; // a still finger for HOLD_MS shows Paste
     const cell = () => el.clientHeight / term.rows;
     const rel = (t) => {
       const r = el.getBoundingClientRect();
@@ -770,12 +783,17 @@
       startX = lastX; startY = lastY; startT = e.timeStamp; moved = false;
       acc = 0; velocity = 0;
       cancelAnimationFrame(glide);
+      clearTimeout(hold);
+      held = false;
+      if (!VIEW_ONLY && e.touches.length === 1) {
+        hold = setTimeout(() => { held = true; showPasteTip(startX, startY); }, HOLD_MS);
+      }
     }, { passive: true });
     el.addEventListener("touchmove", (e) => {
       if (lastY == null) return;
       e.preventDefault(); // stop page rubber-banding; taps still focus
       const t = e.touches[0];
-      if (Math.abs(t.clientX - startX) + Math.abs(t.clientY - startY) > 10) moved = true;
+      if (Math.abs(t.clientX - startX) + Math.abs(t.clientY - startY) > 10) { moved = true; clearTimeout(hold); }
       const dy = lastY - t.clientY;
       const dt = Math.max(1, e.timeStamp - lastT);
       velocity = dy / dt;
@@ -788,8 +806,12 @@
         acc -= lines * cell();
       }
     }, { passive: false });
+    el.addEventListener("touchcancel", () => clearTimeout(hold));
     el.addEventListener("touchend", (e) => {
       lastY = null;
+      clearTimeout(hold);
+      // A hold ends here: the Paste bubble stays up, nothing else happens.
+      if (held) { held = false; velocity = 0; e.preventDefault(); return; }
       // Quick tap on a mouse-capturing TUI → forward as ONE click (switch
       // herdr/tmux tabs, pick list rows). preventDefault stops iOS from
       // synthesizing mousedown/mouseup afterwards — xterm would translate
@@ -825,6 +847,10 @@
       press(b, () => sendData(b.dataset.seq));
     }
     press($("ctrlKey"), () => setCtrl(!ctrlArmed));
+    // click, not press(): Paste opens a box over the screen, and the click a
+    // browser sends after a pointerup would land on its shade and close it.
+    if (VIEW_ONLY) $("pasteKey").classList.add("hide");
+    else $("pasteKey").addEventListener("click", pasteToTerm);
     const setFont = (delta) => {
       term.options.fontSize = Math.max(8, Math.min(20, term.options.fontSize + delta));
       refit();
@@ -1001,6 +1027,57 @@
     $("sheet").classList.add("hide");
     $("sheetShade").classList.add("hide");
     if (rec) { try { rec.abort(); } catch (e) { /* already stopped */ } rec = null; }
+  }
+
+  // Paste into the terminal. A page may read the clipboard from its own button
+  // only over https, and not at all on older iOS. This page is plain http, so
+  // the dependable path is the phone's own Paste in a text box: what lands
+  // there goes on to the terminal at once.
+  const HOLD_MS = 500;
+  function showPasteTip(x, y) {
+    const tip = $("pasteTip"), area = tip.parentNode.getBoundingClientRect();
+    tip.classList.remove("hide");
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    let top = y - area.top - h - 18; // above the finger, where it can be seen
+    if (top < 4) top = y - area.top + 24;
+    tip.style.left = Math.max(4, Math.min(area.width - w - 4, x - area.left - w / 2)) + "px";
+    tip.style.top = top + "px";
+  }
+  function hidePasteTip() { $("pasteTip").classList.add("hide"); }
+  function pasteToTerm() {
+    hidePasteTip();
+    if (VIEW_ONLY || !term) return;
+    const cb = navigator.clipboard;
+    if (!(cb && cb.readText && window.isSecureContext)) return openPaste();
+    cb.readText().then((t) => {
+      if (!t) return openPaste();
+      term.paste(t);
+      term.focus();
+    }, openPaste);
+  }
+  function openPaste() {
+    const ta = el("textarea", { className: "field", rows: 3, placeholder: "Hold here, then tap Paste" });
+    const note = el("div", { className: "note", textContent: "Pasted text goes straight to the terminal, without Enter." });
+    ta.addEventListener("paste", (e) => {
+      const t = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (!t || ta.value) return; // added to typed text: the buttons send it
+      e.preventDefault();
+      closeSheet();
+      term.paste(t);
+      term.focus();
+    });
+    const done = (enter) => () => {
+      const text = ta.value;
+      closeSheet();
+      if (text) term.paste(text);
+      if (text && enter) setTimeout(() => sendData("\r"), 120);
+      else term.focus();
+    };
+    const btns = el("div", { className: "btns" });
+    btns.appendChild(el("button", { textContent: "Insert", onclick: done(false) }));
+    btns.appendChild(el("button", { className: "primary", textContent: "Send", onclick: done(true) }));
+    openSheet("Paste", [ta, note, btns]);
+    ta.focus();
   }
 
   // Voice: browsers allow their speech API on https only, and this page is
@@ -1248,11 +1325,13 @@
   // Playdown sends a small flat description (see BRIDGE_PROTOCOL.md, "Chat-UI
   // sessions"); everything in it is text a model wrote, so it is only ever put
   // in the page with textContent - never innerHTML.
-  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false };
-  let wantNewChat = false, knownIds = null, newTimer;
+  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false };
+  let wantNewChat = false, wantUi = true, knownIds = null, newTimer;
   // Ask Playdown to open something and jump to the session that appears.
   function expectNew(req) {
+    if (!online()) return;
     wantNewChat = true;
+    wantUi = !req.terminal; // Resume can open the session in a terminal instead
     knownIds = sessions.map((x) => x.id);
     clearTimeout(newTimer);
     newTimer = setTimeout(() => { wantNewChat = false; knownIds = null; }, 20000);
@@ -1260,6 +1339,12 @@
   }
 
   function isUi(s) { return s && s.kind === "claude-ui"; }
+  // Pictures come from Playdown as image data URLs. Anything else is not shown:
+  // a web address would make the phone fetch it.
+  const PIC_TYPE = /^image\/(jpeg|png|gif|webp)$/;
+  function safePic(u) {
+    return typeof u === "string" && /^data:image\/(jpeg|png|gif|webp);base64,/.test(u) ? u : "";
+  }
   function ce(tag, cls, text) {
     const n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -1269,13 +1354,15 @@
 
   // Markdown-lite: fenced code, headings, lists, pipe tables, `code`, **bold**.
   function inline(parent, s) {
+    // split() puts the matches at the odd places: only those are code or bold,
+    // so a lone ` or ** in plain text stays as typed.
     const parts = String(s).split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/);
-    for (const p of parts) {
-      if (!p) continue;
-      if (p.length > 2 && p.charAt(0) === "`") parent.appendChild(ce("code", "", p.slice(1, -1)));
-      else if (p.length > 4 && p.slice(0, 2) === "**") parent.appendChild(ce("b", "", p.slice(2, -2)));
-      else parent.appendChild(document.createTextNode(p));
-    }
+    parts.forEach((p, i) => {
+      if (!p) return;
+      if (i % 2 === 0) parent.appendChild(document.createTextNode(p));
+      else if (p.charAt(0) === "`") parent.appendChild(ce("code", "", p.slice(1, -1)));
+      else parent.appendChild(ce("b", "", p.slice(2, -2)));
+    });
   }
   function markdown(text) {
     const root = ce("div", "md");
@@ -1410,7 +1497,7 @@
         const at = ce("div", "atts");
         for (let n = 0; n < nPics; n++) {
           const b = ce("button", "th2");
-          const thumb = t.ims && t.ims[n];
+          const thumb = safePic(t.ims && t.ims[n]);
           if (thumb) { const im = ce("img"); im.src = thumb; im.alt = ""; b.appendChild(im); }
           else b.textContent = "🖼";
           b.setAttribute("aria-label", "Open picture");
@@ -1427,7 +1514,7 @@
         u.appendChild(at);
       }
       if (t.c) u.appendChild(ce("span", "cmd", "/" + t.c + " "));
-      u.appendChild(document.createTextNode(t.c ? String(t.u || "").replace(new RegExp("^/" + t.c.replace(/[^\w-]/g, "") + "\\s*"), "") : t.u));
+      u.appendChild(document.createTextNode(t.c ? String(t.u || "").replace(new RegExp("^/" + t.c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*"), "") : t.u));
       box.appendChild(u);
     }
     if (t.div != null) {
@@ -1663,7 +1750,7 @@
     const kids = [];
     const addModels = (list) => {
       for (const c of list) {
-        const on = m.model && (m.model === c.v || (c.v === "default" && !m.model));
+        const on = m.model ? m.model === c.v : c.v === "default";
         const b = ce("button", "mrow" + (on ? " on" : ""), (on ? "✓ " : "") + c.t);
         if (c.s) b.appendChild(ce("small", "", c.s));
         b.onclick = () => { sendUi({ op: "ui_model", model: c.v }); closeSheet(); };
@@ -1865,7 +1952,7 @@
     if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_pic", id: chat.id, k, n }));
   }
   function onPic(ev) {
-    if (ev.id !== chat.id || ev.k !== pic.k || ev.n !== pic.n || !$("viewer")) return;
+    if (ev.id !== chat.id || ev.k !== pic.k || ev.n !== pic.n || !$("viewer") || !PIC_TYPE.test(ev.mime)) return;
     const im = $("viewer").querySelector("img");
     im.src = "data:" + ev.mime + ";base64," + ev.data;
     im.setAttribute("data-full", "1");
@@ -1875,11 +1962,23 @@
 
   function onUi(ev) {
     if (ev.id !== chat.id) return;
+    // Playdown sends the turns that changed, from index `from` on, in a window
+    // that starts at turn `offset`. A change only fits the turns held here if
+    // nothing was missed since: before the whole chat arrived, after updates
+    // were lost, or once the window moved, it would land in the wrong place.
+    const off = ev.offset || 0;
+    if (ev.from > 0 && (chat.wait || off !== chat.offset || ev.from > chat.turns.length)) {
+      if (!chat.wait && online()) {
+        chat.wait = true;
+        ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); // the whole chat again
+      }
+      return;
+    }
+    chat.wait = false;
     const first = !chat.seen;
     chat.seen = true;
-    // Playdown sends the turns that changed, from index `from` on.
     const from = Math.max(0, Math.min(ev.from || 0, chat.turns.length));
-    chat.offset = ev.offset || 0;
+    chat.offset = off;
     chat.turns = chat.turns.slice(0, from).concat(ev.turns || []);
     chat.meta = ev.meta || chat.meta;
     chat.pending = ev.pending || [];
@@ -1892,15 +1991,20 @@
     if (chat.stick) requestAnimationFrame(toBottom); // after the layout settles
   }
 
+  const drafts = {}; // text typed in each chat, kept while you look elsewhere
   function openChat(id) {
+    if (chat.id && chat.id !== id) leaveChat();
     view = "chat";
     $("viewList").style.display = "none";
     $("viewTerm").style.display = "none";
     $("viewChat").style.display = "flex";
     if (chat.id !== id) {
       chat.id = id; chat.turns = []; chat.nodes = []; chat.meta = null; chat.pending = []; chat.offset = 0;
-      chat.seen = false; chat.opened = new Set(); pendSig = "";
+      chat.seen = false; chat.wait = true; chat.opened = new Set(); pendSig = "";
       chat.files = []; drawChips();
+      $("cin").value = drafts[id] || "";
+      delete drafts[id];
+      growInput();
       const root = $("chatScroll");
       root.innerHTML = "";
       const e = ce("div", "");
@@ -1916,6 +2020,9 @@
   }
   function leaveChat() {
     closePic();
+    if (dictating) { const d = dictating; dictating = null; d.abort(); $("micBtn").className = "rb"; }
+    if (chat.id && $("cin").value) drafts[chat.id] = $("cin").value;
+    $("cin").value = "";
     if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_detach", id: chat.id }));
     chat.id = null;
     $("viewChat").style.display = "none";
@@ -1964,6 +2071,7 @@
     q.oninput = drawHistory;
     openSheet("Resume a Claude session", [q, list]);
     drawHistory();
+    if (!online()) { list.textContent = "Not connected to the computer."; return; }
     ws.send(JSON.stringify({ op: "ui_history" }));
     clearTimeout(histTimer);
     histTimer = setTimeout(() => {
@@ -2122,6 +2230,7 @@
   }
 
   function openSession(id) {
+    if (view === "chat") leaveChat();
     view = "term";
     $("viewList").style.display = "none";
     $("viewTerm").style.display = "flex";
@@ -2157,6 +2266,7 @@
     renderHeader();
     closeRadial();
     closeSheet();
+    hidePasteTip();
     if (term) term.blur(); // let the iOS keyboard close
   }
 
@@ -2166,7 +2276,7 @@
     ws.onopen = () => {
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
-      if (view === "chat" && chat.id) ws.send(JSON.stringify({ op: "ui_attach", id: chat.id }));
+      if (view === "chat" && chat.id) { chat.wait = true; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
     };
     ws.onclose = async () => {
       $("conn").classList.remove("up");
@@ -2193,7 +2303,8 @@
         }
         // "+ Claude chat": open the session Playdown just made.
         if (wantNewChat && knownIds) {
-          const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0)[0];
+          // Only the kind asked for: a tab opened on the computer meanwhile is not it.
+          const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0 && isUi(x) === wantUi)[0];
           if (fresh) { wantNewChat = false; knownIds = null; if (isUi(fresh)) openChat(fresh.id); else openSession(fresh.id); }
         }
         if (view === "list") renderList();
@@ -2225,6 +2336,10 @@
   addEventListener("hashchange", () => location.reload());
 
   $("back").addEventListener("click", goBack);
+  $("pasteTip").addEventListener("click", pasteToTerm); // click: see the paste key
+  const awayFromTip = (e) => { if (!$("pasteTip").contains(e.target)) hidePasteTip(); };
+  document.addEventListener("touchstart", awayFromTip, true);
+  document.addEventListener("mousedown", awayFromTip, true);
   $("err").addEventListener("click", () => $("err").classList.add("hide"));
   initKeybar();
   initQuick();
