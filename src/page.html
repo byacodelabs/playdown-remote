@@ -1749,7 +1749,9 @@
     return box;
   }
   const listPos = {};
-  // Ask Playdown for every step of an agent. A lost answer is asked for again (at most 3 times).
+  // Ask Playdown for every step of an agent. A lost answer is asked for again (at most 3 times
+  // in a row; each answer that arrives starts the count again, so a running agent's open list
+  // keeps refreshing).
   function askSteps(t, a, sk) {
     if (!online() || !chat.id) return;
     const q = chat.asked[sk] || { t: 0, n: 0, tc: 0 };
@@ -1761,7 +1763,9 @@
   function onSteps(ev) {
     if (ev.id !== chat.id) return;
     const sk = ev.tool + ":" + ev.agent;
-    chat.steps[sk] = { count: ev.count || 0, steps: ev.steps || [], tc: (chat.asked[sk] || {}).tc };
+    const q = chat.asked[sk];
+    if (q) q.n = 0;
+    chat.steps[sk] = { count: ev.count || 0, steps: ev.steps || [], tc: q ? q.tc : undefined };
     renderTurnsFrom(0, false);
   }
   // The pill above the composer while workflows run; tap for every agent.
@@ -1799,6 +1803,7 @@
     wfSheetSig = JSON.stringify(wfs);
     const kids = [];
     wfs.forEach((w) => {
+      w.ag = w.ag || [];
       const jump = () => {
         closeSheet();
         jumpTo(document.getElementById("wf-" + w.id));
