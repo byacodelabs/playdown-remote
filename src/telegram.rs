@@ -181,7 +181,7 @@ async fn watch_events(st: Arc<State>) {
     let cached = st.hub.last_sessions.lock().unwrap().clone();
     if let Some(ev) = cached.and_then(|l| serde_json::from_str::<Value>(&l).ok()) {
         if let Some(list) = ev["sessions"].as_array() {
-            for s in list {
+            for s in list.iter().filter(|s| is_terminal(s)) {
                 if let (Some(id), Some(status)) = (s["id"].as_str(), s["status"].as_str()) {
                     statuses.insert(id.to_string(), status.to_string());
                 }
@@ -219,7 +219,7 @@ async fn watch_events(st: Arc<State>) {
             Some("sessions") => {
                 let Some(list) = ev["sessions"].as_array() else { continue };
                 let mut seen: Vec<String> = Vec::new();
-                for s in list {
+                for s in list.iter().filter(|s| is_terminal(s)) {
                     let (Some(id), Some(status)) = (s["id"].as_str(), s["status"].as_str()) else { continue };
                     seen.push(id.to_string());
                     // Attach once per session so the scrollback replay seeds
@@ -257,6 +257,12 @@ async fn watch_events(st: Arc<State>) {
     }
 }
 
+/// Chat-UI sessions (`kind: "claude-ui"`) have no terminal to tail or type
+/// into, so the bot leaves them to the web page.
+fn is_terminal(session: &Value) -> bool {
+    session["kind"].is_null()
+}
+
 /// Cached session list (from the hub) as (id, name, status) rows.
 fn session_rows(st: &State) -> Vec<(String, String, String)> {
     let cached = st.hub.last_sessions.lock().unwrap().clone();
@@ -266,6 +272,7 @@ fn session_rows(st: &State) -> Vec<(String, String, String)> {
         .as_array()
         .map(|list| {
             list.iter()
+                .filter(|s| is_terminal(s))
                 .filter_map(|s| {
                     Some((
                         s["id"].as_str()?.to_string(),
@@ -474,6 +481,18 @@ mod tests {
         (url, rx)
     }
 
+    #[test]
+    fn chat_ui_sessions_are_not_terminals_for_the_bot() {
+        let (_url, _rx) = ((), ());
+        let st = state(false, b"");
+        *st.hub.last_sessions.lock().unwrap() = Some(
+            r#"{"ev":"sessions","sessions":[{"id":"s1","label":"zsh","status":"idle"},{"id":"u1","label":"Claude","status":"blocked","kind":"claude-ui"}]}"#.to_string(),
+        );
+        let rows = session_rows(&st);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "s1");
+    }
+
     fn state(redact: bool, screen_bytes: &[u8]) -> Arc<State> {
         let (to_tx, _to_rx) = tokio::sync::mpsc::channel::<String>(8);
         let hub = Arc::new(Hub {
@@ -484,6 +503,7 @@ mod tests {
             )),
             connected: Mutex::new(true),
             viewers: AtomicU32::new(0),
+            ui_watch: Mutex::new(Default::default()),
         });
         let mut parser = vt100::Parser::new(VT_ROWS, VT_COLS, 0);
         parser.process(screen_bytes);

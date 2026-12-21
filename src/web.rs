@@ -142,6 +142,17 @@ async fn client(socket: WebSocket, st: AppState) {
         }
     }
 
+    // Chat-UI sessions this phone watches, released on every exit path.
+    struct UiWatch(std::sync::Arc<crate::bridge::Hub>, std::collections::HashSet<String>);
+    impl Drop for UiWatch {
+        fn drop(&mut self) {
+            for id in self.1.drain() {
+                self.0.ui_detach(&id);
+            }
+        }
+    }
+    let mut watching = UiWatch(st.hub.clone(), Default::default());
+
     let mut events = st.hub.events.subscribe();
     loop {
         tokio::select! {
@@ -161,6 +172,41 @@ async fn client(socket: WebSocket, st: AppState) {
                     "sessions" | "attach" => {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
+                    // Watching a chat-UI session changes nothing on the
+                    // computer, so view-only phones may do it.
+                    "ui_attach" => {
+                        if let Some(id) = ui_id(&req) {
+                            if watching.1.insert(id.to_string()) {
+                                st.hub.ui_attach(id);
+                            } else {
+                                // Reopened (or a second tab): ask for the whole chat again.
+                                let _ = st.hub.to_bridge.send(serde_json::json!({ "op": "ui_attach", "id": id }).to_string()).await;
+                            }
+                        }
+                    }
+                    "ui_detach" => {
+                        if let Some(id) = ui_id(&req) {
+                            if watching.1.remove(id) {
+                                st.hub.ui_detach(id);
+                            }
+                        }
+                    }
+                    // Listing past Claude sessions only reads: view-only phones may.
+                    "ui_history" if text.len() <= 4096 => {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
+                    // Opening a picture from the chat only reads: view-only phones may.
+                    "ui_pic" if ui_id(&req).is_some() && text.len() <= 4096 => {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
+                    // Acting on a chat-UI session is typing: blocked when view-only.
+                    // (A message may carry photos and files: bounded, not unlimited.)
+                    "ui_send" | "ui_allow" | "ui_deny" | "ui_interrupt" | "ui_mode" | "ui_model"
+                    | "ui_effort" | "ui_open"
+                        if !st.view_only && text.len() <= MAX_UI_REQUEST =>
+                    {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
                     // Anything that mutates the desktop (typing, PTY reflow,
                     // tab management) is blocked for view-only watchers.
                     "input" | "resize" | "open" | "close" if !st.view_only => {
@@ -171,6 +217,14 @@ async fn client(socket: WebSocket, st: AppState) {
             }
         }
     }
+}
+
+/// Largest `ui_*` request forwarded (a message with attachments, base64).
+const MAX_UI_REQUEST: usize = 16 * 1024 * 1024;
+
+/// The session id of a `ui_*` request: present, short, and plain.
+fn ui_id(req: &serde_json::Value) -> Option<&str> {
+    req["id"].as_str().filter(|i| !i.is_empty() && i.len() <= 64)
 }
 
 /// Tiny split helper so we don't pull the futures crate: wraps WebSocket
