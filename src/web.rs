@@ -205,6 +205,10 @@ async fn client(socket: WebSocket, st: AppState) {
                     "ui_pic" if ui_id(&req).is_some() && text.len() <= 4096 => {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
+                    // Reading every step of a workflow agent only reads: view-only phones may.
+                    "ui_steps" if ui_id(&req).is_some() && text.len() <= 4096 => {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
                     // Acting on a chat-UI session is typing: blocked when view-only.
                     // (A message may carry photos and files: bounded, not unlimited.)
                     "ui_send" | "ui_allow" | "ui_deny" | "ui_interrupt" | "ui_mode" | "ui_model"
