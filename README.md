@@ -103,6 +103,12 @@ A session marked **UI** opens as a chat instead of a terminal:
   A session that is already open just opens.
 - Pictures and files on a message show as thumbnails and chips; tap a
   picture to see it full size (a screen-sized copy is fetched when you tap).
+- **Workflows**: a running workflow shows as one card: the phase it is in
+  (tap for every phase), its agents with what each is doing now, and their
+  latest steps. **Show all N steps** fetches the whole list of one agent. A
+  pill above the composer counts the running workflows and agents; tap it for
+  the list. Background tasks that end show as one line (`Workflow "…"
+  completed`, `Command "…" Exit code 1`).
 - **+ Claude chat** in the list starts a new chat session on the computer.
   Chat sessions run on the computer only, and are not shown in Telegram.
 - **`--view-only`**: you can read the chat but not send, answer or change
