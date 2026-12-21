@@ -626,12 +626,15 @@
     vvTimer = setTimeout(() => {
       const vv = window.visualViewport;
       if (vv) {
-        // Android Chrome pans the visual viewport to the focused input
-        // instead of resizing the page: follow where it is (top) and how
-        // tall it is, or the page hangs above the keyboard with a gap below.
+        // Undo the page scroll first, then follow what is left: Android
+        // Chrome pans the visual viewport to the focused input instead of
+        // resizing the page, so track where it is (top) and how tall it is,
+        // or the page hangs above the keyboard with a gap below. Read before
+        // the reset, the offset could include a scroll the reset just undid
+        // and push the bottom of the page under the keyboard.
+        window.scrollTo(0, 0);
         document.body.style.top = Math.round(vv.offsetTop) + "px";
         document.body.style.height = Math.round(vv.height) + "px";
-        window.scrollTo(0, 0);
       }
       refit();
       if (view === "chat" && chat.stick) toBottom();
@@ -1248,11 +1251,13 @@
   // Playdown sends a small flat description (see BRIDGE_PROTOCOL.md, "Chat-UI
   // sessions"); everything in it is text a model wrote, so it is only ever put
   // in the page with textContent - never innerHTML.
-  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false };
-  let wantNewChat = false, knownIds = null, newTimer;
+  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false };
+  let wantNewChat = false, wantUi = true, knownIds = null, newTimer;
   // Ask Playdown to open something and jump to the session that appears.
   function expectNew(req) {
+    if (!online()) return;
     wantNewChat = true;
+    wantUi = !req.terminal; // Resume can open the session in a terminal instead
     knownIds = sessions.map((x) => x.id);
     clearTimeout(newTimer);
     newTimer = setTimeout(() => { wantNewChat = false; knownIds = null; }, 20000);
@@ -1260,6 +1265,12 @@
   }
 
   function isUi(s) { return s && s.kind === "claude-ui"; }
+  // Pictures come from Playdown as image data URLs. Anything else is not shown:
+  // a web address would make the phone fetch it.
+  const PIC_TYPE = /^image\/(jpeg|png|gif|webp)$/;
+  function safePic(u) {
+    return typeof u === "string" && /^data:image\/(jpeg|png|gif|webp);base64,/.test(u) ? u : "";
+  }
   function ce(tag, cls, text) {
     const n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -1269,13 +1280,15 @@
 
   // Markdown-lite: fenced code, headings, lists, pipe tables, `code`, **bold**.
   function inline(parent, s) {
+    // split() puts the matches at the odd places: only those are code or bold,
+    // so a lone ` or ** in plain text stays as typed.
     const parts = String(s).split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/);
-    for (const p of parts) {
-      if (!p) continue;
-      if (p.length > 2 && p.charAt(0) === "`") parent.appendChild(ce("code", "", p.slice(1, -1)));
-      else if (p.length > 4 && p.slice(0, 2) === "**") parent.appendChild(ce("b", "", p.slice(2, -2)));
-      else parent.appendChild(document.createTextNode(p));
-    }
+    parts.forEach((p, i) => {
+      if (!p) return;
+      if (i % 2 === 0) parent.appendChild(document.createTextNode(p));
+      else if (p.charAt(0) === "`") parent.appendChild(ce("code", "", p.slice(1, -1)));
+      else parent.appendChild(ce("b", "", p.slice(2, -2)));
+    });
   }
   function markdown(text) {
     const root = ce("div", "md");
@@ -1410,7 +1423,7 @@
         const at = ce("div", "atts");
         for (let n = 0; n < nPics; n++) {
           const b = ce("button", "th2");
-          const thumb = t.ims && t.ims[n];
+          const thumb = safePic(t.ims && t.ims[n]);
           if (thumb) { const im = ce("img"); im.src = thumb; im.alt = ""; b.appendChild(im); }
           else b.textContent = "🖼";
           b.setAttribute("aria-label", "Open picture");
@@ -1427,7 +1440,7 @@
         u.appendChild(at);
       }
       if (t.c) u.appendChild(ce("span", "cmd", "/" + t.c + " "));
-      u.appendChild(document.createTextNode(t.c ? String(t.u || "").replace(new RegExp("^/" + t.c.replace(/[^\w-]/g, "") + "\\s*"), "") : t.u));
+      u.appendChild(document.createTextNode(t.c ? String(t.u || "").replace(new RegExp("^/" + t.c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*"), "") : t.u));
       box.appendChild(u);
     }
     if (t.div != null) {
@@ -1663,7 +1676,7 @@
     const kids = [];
     const addModels = (list) => {
       for (const c of list) {
-        const on = m.model && (m.model === c.v || (c.v === "default" && !m.model));
+        const on = m.model ? m.model === c.v : c.v === "default";
         const b = ce("button", "mrow" + (on ? " on" : ""), (on ? "✓ " : "") + c.t);
         if (c.s) b.appendChild(ce("small", "", c.s));
         b.onclick = () => { sendUi({ op: "ui_model", model: c.v }); closeSheet(); };
@@ -1865,7 +1878,7 @@
     if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_pic", id: chat.id, k, n }));
   }
   function onPic(ev) {
-    if (ev.id !== chat.id || ev.k !== pic.k || ev.n !== pic.n || !$("viewer")) return;
+    if (ev.id !== chat.id || ev.k !== pic.k || ev.n !== pic.n || !$("viewer") || !PIC_TYPE.test(ev.mime)) return;
     const im = $("viewer").querySelector("img");
     im.src = "data:" + ev.mime + ";base64," + ev.data;
     im.setAttribute("data-full", "1");
@@ -1875,11 +1888,23 @@
 
   function onUi(ev) {
     if (ev.id !== chat.id) return;
+    // Playdown sends the turns that changed, from index `from` on, in a window
+    // that starts at turn `offset`. A change only fits the turns held here if
+    // nothing was missed since: before the whole chat arrived, after updates
+    // were lost, or once the window moved, it would land in the wrong place.
+    const off = ev.offset || 0;
+    if (ev.from > 0 && (chat.wait || off !== chat.offset || ev.from > chat.turns.length)) {
+      if (!chat.wait && online()) {
+        chat.wait = true;
+        ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); // the whole chat again
+      }
+      return;
+    }
+    chat.wait = false;
     const first = !chat.seen;
     chat.seen = true;
-    // Playdown sends the turns that changed, from index `from` on.
     const from = Math.max(0, Math.min(ev.from || 0, chat.turns.length));
-    chat.offset = ev.offset || 0;
+    chat.offset = off;
     chat.turns = chat.turns.slice(0, from).concat(ev.turns || []);
     chat.meta = ev.meta || chat.meta;
     chat.pending = ev.pending || [];
@@ -1892,15 +1917,20 @@
     if (chat.stick) requestAnimationFrame(toBottom); // after the layout settles
   }
 
+  const drafts = {}; // text typed in each chat, kept while you look elsewhere
   function openChat(id) {
+    if (chat.id && chat.id !== id) leaveChat();
     view = "chat";
     $("viewList").style.display = "none";
     $("viewTerm").style.display = "none";
     $("viewChat").style.display = "flex";
     if (chat.id !== id) {
       chat.id = id; chat.turns = []; chat.nodes = []; chat.meta = null; chat.pending = []; chat.offset = 0;
-      chat.seen = false; chat.opened = new Set(); pendSig = "";
+      chat.seen = false; chat.wait = true; chat.opened = new Set(); pendSig = "";
       chat.files = []; drawChips();
+      $("cin").value = drafts[id] || "";
+      delete drafts[id];
+      growInput();
       const root = $("chatScroll");
       root.innerHTML = "";
       const e = ce("div", "");
@@ -1916,6 +1946,9 @@
   }
   function leaveChat() {
     closePic();
+    if (dictating) { const d = dictating; dictating = null; d.abort(); $("micBtn").className = "rb"; }
+    if (chat.id && $("cin").value) drafts[chat.id] = $("cin").value;
+    $("cin").value = "";
     if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_detach", id: chat.id }));
     chat.id = null;
     $("viewChat").style.display = "none";
@@ -1964,6 +1997,7 @@
     q.oninput = drawHistory;
     openSheet("Resume a Claude session", [q, list]);
     drawHistory();
+    if (!online()) { list.textContent = "Not connected to the computer."; return; }
     ws.send(JSON.stringify({ op: "ui_history" }));
     clearTimeout(histTimer);
     histTimer = setTimeout(() => {
@@ -2122,6 +2156,7 @@
   }
 
   function openSession(id) {
+    if (view === "chat") leaveChat();
     view = "term";
     $("viewList").style.display = "none";
     $("viewTerm").style.display = "flex";
@@ -2166,7 +2201,7 @@
     ws.onopen = () => {
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
-      if (view === "chat" && chat.id) ws.send(JSON.stringify({ op: "ui_attach", id: chat.id }));
+      if (view === "chat" && chat.id) { chat.wait = true; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
     };
     ws.onclose = async () => {
       $("conn").classList.remove("up");
@@ -2193,7 +2228,8 @@
         }
         // "+ Claude chat": open the session Playdown just made.
         if (wantNewChat && knownIds) {
-          const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0)[0];
+          // Only the kind asked for: a tab opened on the computer meanwhile is not it.
+          const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0 && isUi(x) === wantUi)[0];
           if (fresh) { wantNewChat = false; knownIds = null; if (isUi(fresh)) openChat(fresh.id); else openSession(fresh.id); }
         }
         if (view === "list") renderList();
