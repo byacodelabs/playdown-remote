@@ -315,6 +315,7 @@
   }
   .div:before, .div:after { content: ""; flex: 1; height: 1px; background: #30363d; }
   .div span { padding: 0 10px; }
+  .div.day { margin: 14px 0 10px; }
   .md { font-size: 15px; line-height: 1.5; word-break: break-word; -webkit-user-select: text; user-select: text; margin-bottom: 8px; }
   .md p { margin: 0 0 8px; }
   .md p:last-child, .md ul:last-child { margin-bottom: 0; }
@@ -2037,8 +2038,33 @@
     $("sheet").scrollTop = keep;
   }
 
+  // ---- time of a message ----
+  // `ts`: when you sent it, `te`: when the newest reply line was written (ms). Both are
+  // optional: an older Playdown does not send them and the chat looks as before.
+  function fullTime(ms) { return new Date(ms).toLocaleString([], { dateStyle: "full", timeStyle: "medium" }); }
+  function dayStart(ms) { return new Date(new Date(ms).toDateString()).getTime(); }
+  // The divider before a message on another day than the one before it ("Today", "Yesterday", "Mon, 21 Dec").
+  function dayLabel(prev, ms) {
+    if (!ms) return null;
+    const today = dayStart(Date.now()), day = dayStart(ms);
+    if (prev ? dayStart(prev) === day : day === today) return null;
+    if (day === today) return "Today";
+    const y = new Date(today); y.setDate(y.getDate() - 1);
+    if (day === y.getTime()) return "Yesterday";
+    const o = { weekday: "short", day: "numeric", month: "short" };
+    if (new Date(ms).getFullYear() !== new Date().getFullYear()) o.year = "numeric";
+    return new Date(ms).toLocaleDateString([], o);
+  }
+
   function turnNode(t, idx) {
     const box = ce("div", "turn");
+    const before = chat.turns[idx - chat.offset - 1];
+    const brk = dayLabel(before && (before.ts || before.te), t.ts || t.te);
+    if (brk) {
+      const dd = ce("div", "div day");
+      dd.appendChild(ce("span", "", brk));
+      box.appendChild(dd);
+    }
     if (t.u != null || t.c) {
       const u = ce("div", "ubub");
       // Pictures and files on the message: thumbnails that open full size.
@@ -2070,7 +2096,11 @@
         u.className = "ubub pin";
         u.setAttribute("data-pin", String(t.u || "").trim() || (nPics ? "🖼 Picture" : "Attached files"));
       }
-      if (t.at) u.appendChild(ce("div", "at", clock(t.at)));
+      if (t.ts) {
+        const tm = ce("div", "at", clock(t.ts));
+        tm.title = fullTime(t.ts);
+        u.appendChild(tm);
+      }
       box.appendChild(u);
     }
     if (t.div != null) {
@@ -2079,10 +2109,16 @@
       box.appendChild(d);
     } else {
       (t.rows || []).forEach((r, i) => { const n = rowNode(r, idx + ":" + i); if (n) box.appendChild(n); });
-      const meta = [];
-      if (t.d && t.end) meta.push(clock(t.end));
-      if (t.d && t.ms) meta.push(t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms");
-      if (meta.length) box.appendChild(ce("div", "tmeta", meta.join(" · ")));
+      if (t.d) {
+        const parts = [];
+        if (t.te) parts.push(clock(t.te));
+        if (t.ms) parts.push(t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms");
+        if (parts.length) {
+          const m = ce("div", "tmeta", parts.join(" \u00b7 "));
+          if (t.te) m.title = fullTime(t.te);
+          box.appendChild(m);
+        }
+      }
     }
     return box;
   }
