@@ -79,6 +79,8 @@ USAGE: playdown-remote [OPTIONS]
   12 can't report the keyboard's size, so while you type in the terminal the
   page makes room for the size those iPads and iPhones are known to have.
   With a hardware keyboard that room stays empty.
+  Safari before 16 can't run the GPU renderer either: there the terminal's
+  rows slide as one block, and only rows that came in are drawn.
 
 ## Claude chat on the phone
 

@@ -223,6 +223,10 @@
   /* Safari 12 (no visualViewport): xterm's hidden input stays at the top, so
      iOS has nothing to scroll into view when the keyboard opens. The page
      makes room for the keyboard itself: see keyboardHeight(). */
+  /* The terminal's rows in browsers without the GPU renderer: initStrips(). */
+  .strips { position: absolute; top: 0; right: 0; bottom: 0; left: 0; overflow: hidden; }
+  .strips div { position: absolute; top: 0; left: 0; background: #0d1117; will-change: transform; }
+  .strips .block { width: 0; height: 0; }
   .novv .xterm .xterm-helper-textarea {
     position: fixed !important; top: 0 !important; left: 0 !important;
   }
@@ -774,12 +778,13 @@
     term.loadAddon(fit);
     term.open($("term"));
     // GPU renderer — the DOM renderer chokes on full-screen TUI repaints
-    // (every scroll step redraws the whole screen). Graceful fallback.
+    // (every scroll step redraws the whole screen). Safari before 16 can't
+    // run it: there the DOM renderer's rows become strips (initStrips).
     try {
       const gl = new WebglAddon.WebglAddon();
       gl.onContextLoss(() => gl.dispose());
       term.loadAddon(gl);
-    } catch { /* old WebView → DOM renderer */ }
+    } catch (e) { initStrips(term); }
     fit.fit();
     addEventListener("resize", refit);
     if (!VIEW_ONLY) {
@@ -794,6 +799,150 @@
       });
     }
     initTouchScroll();
+  }
+
+  // Without the GPU renderer, xterm redraws every row for each line scrolled,
+  // which an old iPad manages only a few times a second. Here the rows are
+  // drawn the way a scroll view does it: strips on one block, and a scroll
+  // slides the block (the compositor does that, even while the script is
+  // busy) and draws only the rows that came in. Rows that stay put around the
+  // scrolled part, like a prompt, are pinned above the block. xterm's own rows
+  // remain in the page, hidden, as the source.
+  let scrolledAt = 0; // when scrollTerm last ran: only its moves slide
+  function initStrips(t) {
+    const src = t.element.querySelector(".xterm-rows");
+    const div = (parent) => parent.appendChild(document.createElement("div"));
+    const box = document.createElement("div");
+    let block, base = 0; // row y sits on the block at place y + base
+    let strips = new Map(), pins = []; // place -> strip; row -> pinned strip
+    let keys = [], css = "", h = 0; // each row's HTML; a row's style and height
+    // The last slide: from and to (px), start, length, and how long after a
+    // draw a slide shows on the screen.
+    let from = 0, to = 0, slidAt = 0, ms = 80, lag = 0;
+
+    const put = (el, px) => { el.style.transform = `translate3d(0, ${px}px, 0)`; };
+    const blank = (k) => !k.replace(/<[^>]*>/g, "").trim();
+    function strip(parent, place) {
+      const el = div(parent);
+      el.style.cssText = css;
+      put(el, place * h);
+      return { el, key: "" };
+    }
+    function write(s, key) {
+      if (s.key !== key) s.el.innerHTML = s.key = key;
+    }
+    // Row y's strip on the block; one that is far out of view is reused.
+    function onBlock(y, key) {
+      const at = y + base;
+      let s = strips.get(at);
+      if (!s && strips.size > keys.length + 24) {
+        for (const p of strips.keys()) {
+          if (p >= base - 12 && p < base + keys.length + 12) continue;
+          s = strips.get(p);
+          strips.delete(p);
+          put(s.el, at * h);
+          break;
+        }
+      }
+      if (!s) s = strip(block, at);
+      strips.set(at, s);
+      write(s, key);
+    }
+    function pin(y, key) {
+      const s = pins[y] || (pins[y] = strip(box, y));
+      s.el.style.display = "";
+      s.on = true;
+      write(s, key);
+    }
+
+    // Slide the block to its place for `base`. The starting point is worked out
+    // here: left to itself, the browser takes it from a clock that stood still
+    // while the script was busy, and the text jumps back first.
+    function slide() {
+      const now = performance.now(), gap = now - slidAt;
+      const left = Math.max(0, 1 - Math.max(0, gap + lag) / ms);
+      from = to + (from - to) * left;
+      to = -base * h;
+      // As long as the time between slides, so one runs into the next.
+      if (gap < 400) ms = Math.max(50, Math.min(250, ms * 0.6 + gap * 0.5));
+      slidAt = now + lag;
+      block.style.transition = "none";
+      put(block, from);
+      void block.offsetHeight;
+      block.style.transition = `transform ${Math.round(ms)}ms linear`;
+      put(block, to);
+      setTimeout(() => { // this frame is on the screen now
+        lag = lag * 0.5 + Math.min(200, performance.now() - now) * 0.5;
+        slidAt = performance.now();
+      }, 0);
+    }
+
+    // Did a run of rows move? { by, lo, hi }: row y of lo..hi was at y + by.
+    function findMove(a, b) {
+      const at = new Map(), votes = new Map();
+      a.forEach((k, y) => at.set(k, at.has(k) ? -1 : y)); // -1: more than once
+      let by = 0, top = 2;
+      b.forEach((k, y) => {
+        const was = at.get(k);
+        if (was === undefined || was < 0 || was === y) return;
+        const n = (votes.get(was - y) || 0) + 1;
+        votes.set(was - y, n);
+        if (n > top) { top = n; by = was - y; }
+      });
+      if (!by) return null;
+      let lo = b.length, hi = -1;
+      b.forEach((k, y) => {
+        if (a[y + by] !== k || a[y] === k) return;
+        lo = Math.min(lo, y);
+        hi = Math.max(hi, y);
+      });
+      // Then the rows that came in behind them, up to one that stayed.
+      const fresh = (y) => y >= 0 && y < b.length && (a[y] !== b[y] || blank(b[y]));
+      for (let i = Math.abs(by); i > 0 && fresh(by > 0 ? hi + 1 : lo - 1); i--) {
+        if (by > 0) hi++; else lo--;
+      }
+      return { by, lo, hi };
+    }
+
+    function draw(first, last) {
+      const rows = src.children, now = performance.now();
+      if (!rows.length) return;
+      box.className = src.className + " strips";
+      if (rows.length !== keys.length || rows[0].style.cssText !== css) {
+        // Another size: start over.
+        css = rows[0].style.cssText;
+        h = parseFloat(rows[0].style.height);
+        box.textContent = "";
+        block = div(box);
+        block.className = "block";
+        base = from = to = 0; strips = new Map(); pins = [];
+        keys = Array.from(rows, () => "");
+        first = 0; last = rows.length - 1;
+      }
+      const next = keys.slice();
+      for (let y = first; y <= last && y < rows.length; y++) next[y] = rows[y].innerHTML;
+      const m = now - scrolledAt < 600 ? findMove(keys, next) : null;
+      keys = next;
+      if (m) {
+        base += m.by;
+        slide();
+      }
+      next.forEach((key, y) => {
+        const stays = m ? y < m.lo || y > m.hi : pins[y] && pins[y].on;
+        if (stays) return pin(y, key);
+        onBlock(y, key);
+        if (pins[y] && pins[y].on) { pins[y].on = false; pins[y].el.style.display = "none"; }
+      });
+    }
+
+    src.parentNode.insertBefore(box, src.nextSibling);
+    src.style.display = "none";
+    t.onRender((e) => draw(e.start, e.end));
+    // xterm redraws the cursor's row on focus changes without telling.
+    const all = () => setTimeout(() => { if (t === term) draw(0, t.rows - 1); }, 0);
+    t.textarea.addEventListener("focus", all);
+    t.textarea.addEventListener("blur", all);
+    draw(0, t.rows - 1);
   }
 
   function setCtrl(v) {
@@ -831,18 +980,24 @@
   //   reports at the touch position, batched per animation frame into ONE
   //   message: one input read, one repaint (a flood of single reports is a
   //   redraw storm that garbles TUIs). A batch holds at most WHEEL_STEP
-  //   reports and the rest waits for the next frame, so a fast drag scrolls
-  //   at an even pace, and as far as the finger went, instead of in jumps.
+  //   reports per 60th of a second and the rest waits for the next frame, so
+  //   a fast drag scrolls at an even pace, and as far as the finger went,
+  //   instead of in jumps. A slow device draws fewer frames, so each of its
+  //   batches holds more (up to WHEEL_MAX): fewer repaints, same speed.
   //   A backlog past WHEEL_BACKLOG is stale and dropped.
   // - Alt-screen without mouse (plain tmux, less): arrow keys - the alt
   //   buffer has no scrollback, scrollLines would be a no-op.
   // - Plain shells: local scrollback via scrollLines.
-  const WHEEL_STEP = 4, WHEEL_BACKLOG = 16;
-  let wheelAcc = 0, wheelPos = [1, 1], wheelRaf = 0;
-  function flushWheel() {
+  const WHEEL_STEP = 4, WHEEL_MAX = 12, WHEEL_BACKLOG = 16;
+  let wheelAcc = 0, wheelPos = [1, 1], wheelRaf = 0, wheelAt = 0;
+  function flushWheel(now) {
     wheelRaf = 0;
+    const gap = now - wheelAt; // a long one is a pause, not a slow frame
+    const frames = gap > 250 ? 1 : Math.max(1, Math.round(gap / 16.7));
+    wheelAt = now;
+    const most = Math.min(WHEEL_MAX, WHEEL_STEP * frames);
     wheelAcc = Math.max(-WHEEL_BACKLOG, Math.min(WHEEL_BACKLOG, wheelAcc));
-    const n = Math.max(-WHEEL_STEP, Math.min(WHEEL_STEP, wheelAcc));
+    const n = Math.max(-most, Math.min(most, wheelAcc));
     wheelAcc -= n;
     if (!n) return;
     const btn = n > 0 ? 65 : 64; // 65 = wheel down, 64 = wheel up
@@ -851,6 +1006,7 @@
   }
   function scrollTerm(lines, x, y) {
     if (!lines) return;
+    scrolledAt = performance.now();
     if (mouseOn()) {
       wheelPos = cellPos(x, y);
       wheelAcc += lines;
@@ -944,7 +1100,7 @@
       let prev = 0;
       const step = (now) => {
         if (current !== sid || view !== "term" || !term) return; // left the terminal
-        const dt = prev ? Math.min(50, now - prev) : 16;
+        const dt = prev ? Math.min(100, now - prev) : 16;
         prev = now;
         acc += v * dt;
         v *= Math.pow(DECEL, dt);
