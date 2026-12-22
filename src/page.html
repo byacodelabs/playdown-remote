@@ -417,6 +417,9 @@
   .wsh-ag b { display: block; font-size: 14px; word-break: break-word; overflow-wrap: anywhere; }
   .wsh-ag small { display: block; color: #8d96a0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .note.error { background: #3d1d1d; border-color: rgba(248, 81, 73, .55); color: #ffb4ac; }
+  .at { font-size: 11px; color: #8d96a0; white-space: nowrap; }
+  .ubub .at { margin-top: 3px; text-align: right; color: #9fb4d6; }
+  .tl .at { flex-shrink: 0; }
   .tmeta { color: #6e7681; font-size: 11.5px; margin: -2px 0 6px; }
 
   #pend { flex-shrink: 0; max-height: 52%; overflow-y: auto; -webkit-overflow-scrolling: touch; }
@@ -1745,11 +1748,21 @@
     return box;
   }
 
+  // hh:mm:ss, in this phone's time zone.
+  function clock(ms) {
+    const d = new Date(ms);
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+  }
+
   function rowNode(r, key) {
     switch (r.t) {
       case "text": return markdown(r.x);
       case "think": return ce("div", "think", r.on ? "Thinking…" : (r.ms ? "Thought for " + Math.max(1, Math.round(r.ms / 1000)) + "s" : "Thought"));
-      case "note": return ce("div", "note" + (r.l === "error" ? " error" : ""), r.x);
+      case "note": {
+        const d = ce("div", "note" + (r.l === "error" ? " error" : ""), r.x);
+        if (r.at) d.appendChild(ce("div", "at", clock(r.at)));
+        return d;
+      }
       case "compact": {
         const d = ce("div", "div");
         d.appendChild(ce("span", "", "Conversation compacted"));
@@ -1762,6 +1775,7 @@
         d.appendChild(ce("span", "", r.w));
         if (r.n) d.appendChild(ce("span", "nm", "\u201c" + r.n + "\u201d"));
         if (r.e) d.appendChild(ce("span", "en", r.e));
+        if (r.at) d.appendChild(ce("span", "at", clock(r.at)));
         return d;
       }
     }
@@ -2056,6 +2070,7 @@
         u.className = "ubub pin";
         u.setAttribute("data-pin", String(t.u || "").trim() || (nPics ? "🖼 Picture" : "Attached files"));
       }
+      if (t.at) u.appendChild(ce("div", "at", clock(t.at)));
       box.appendChild(u);
     }
     if (t.div != null) {
@@ -2064,7 +2079,10 @@
       box.appendChild(d);
     } else {
       (t.rows || []).forEach((r, i) => { const n = rowNode(r, idx + ":" + i); if (n) box.appendChild(n); });
-      if (t.d && t.ms) box.appendChild(ce("div", "tmeta", (t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms")));
+      const meta = [];
+      if (t.d && t.end) meta.push(clock(t.end));
+      if (t.d && t.ms) meta.push(t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms");
+      if (meta.length) box.appendChild(ce("div", "tmeta", meta.join(" · ")));
     }
     return box;
   }
