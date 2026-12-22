@@ -76,8 +76,11 @@ USAGE: playdown-remote [OPTIONS]
 - **Browsers**: Safari 12 (iOS 12) and newer. The xterm.js files in `assets/`
   are xterm 5.5.0, addon-fit 0.10.0 and addon-webgl 0.18.0, lowered with
   `esbuild --target=safari12 --minify` so older Safari can parse them. Safari
-  12 can't report the keyboard's size, so there the page scrolls up while
-  the keyboard is open instead of shrinking to fit above it.
+  12 can't report the keyboard's size, so while you type in the terminal the
+  page makes room for the size those iPads and iPhones are known to have.
+  With a hardware keyboard that room stays empty.
+  Safari before 16 can't run the GPU renderer either: there the terminal's
+  rows slide as one block, and only rows that came in are drawn.
 
 ## Claude chat on the phone
 
