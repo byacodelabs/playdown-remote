@@ -220,13 +220,25 @@
     font: 12.5px ui-monospace, Menlo, monospace; word-break: break-all;
   }
   .lk small { display: block; margin-top: 5px; color: #8d96a0; font: 12px -apple-system, sans-serif; word-break: normal; }
-  /* Safari 12 has no visualViewport, so the page can't measure the keyboard.
-     iOS does scroll the focused input into view, though, and xterm's hidden
-     input follows the cursor (often near the top). Pinned to the bottom, that
-     scroll lifts the prompt and the key bar above the keyboard. */
+  /* Safari 12 has no visualViewport, so the page can't tell how much of it
+     the keyboard covers, and leaving it to iOS to scroll the prompt into view
+     does not work reliably. While you type there, the key bar moves to the
+     top and #echo shows the terminal's last lines (the prompt) over its top
+     rows: both stay above the keyboard, whatever its height. xterm's hidden
+     input sits at the top too, so iOS has nothing to scroll into view. */
   .novv .xterm .xterm-helper-textarea {
-    position: fixed !important; top: auto !important; bottom: 0 !important; left: 0 !important;
+    position: fixed !important; top: 0 !important; left: 0 !important;
   }
+  .typing .keybar { order: -1; border-top: none; border-bottom: 1px solid #30363d; }
+  #echo {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 4; pointer-events: none;
+    padding: 4px 4px 6px 8px; background: #161b22; border-bottom: 1px solid #58a6ff;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, .5); color: #e6edf3;
+    font-family: ui-monospace, Menlo, monospace; line-height: 1.25; white-space: pre; overflow: hidden;
+  }
+  #echo:empty { display: none; }
+  #echo div { min-height: 1.25em; }
+  #echo .inv { background: #e6edf3; color: #0d1117; }
   .plain {
     white-space: pre-wrap; word-break: break-all; color: #e6edf3;
     font: 12px ui-monospace, Menlo, monospace; -webkit-user-select: text; user-select: text;
@@ -530,6 +542,7 @@
   <div id="viewTerm">
     <main>
       <div id="term"></div>
+      <div id="echo" class="hide"></div>
       <button id="pasteTip" class="hide">Paste</button>
       <div id="radial" class="hide"><div id="radialHint"></div></div>
       <button id="fab" class="hide" aria-label="Quick actions"></button>
@@ -738,6 +751,11 @@
         if (!a || !/^(INPUT|TEXTAREA)$/.test(a.tagName)) window.scrollTo(0, 0);
       }, 300);
     });
+    // The prompt and the key bar are at the top while typing (see initEcho):
+    // a page scroll would only move them away.
+    addEventListener("scroll", () => {
+      if (document.body.classList.contains("typing") && window.pageYOffset) window.scrollTo(0, 0);
+    });
   }
 
   function initTerm() {
@@ -775,6 +793,63 @@
       });
     }
     initTouchScroll();
+    initEcho();
+  }
+
+  // Safari 12 while typing (see .novv and #echo in the CSS): the terminal's
+  // last lines, redrawn as it renders, with inverse cells kept so a TUI's own
+  // cursor shows. Rows match the terminal's font, so columns line up.
+  let echoReady = false;
+  function initEcho() {
+    if (window.visualViewport || VIEW_ONLY || echoReady) return;
+    echoReady = true;
+    const box = $("echo"), ROWS = 6;
+    let raf = 0, sub = null;
+    const row = (line) => {
+      const div = document.createElement("div");
+      let run = "", inv = false;
+      const flush = () => {
+        if (!run) return;
+        const s = document.createElement("span");
+        if (inv) s.className = "inv";
+        s.textContent = run;
+        div.appendChild(s);
+        run = "";
+      };
+      for (let x = 0; x < line.length; x++) {
+        const c = line.getCell(x);
+        if (!c || !c.getWidth()) continue; // the second half of a wide character
+        const i = !!c.isInverse();
+        if (i !== inv) { flush(); inv = i; }
+        run += c.getChars() || " ";
+      }
+      flush();
+      return div;
+    };
+    const draw = () => {
+      raf = 0;
+      if (!term) return;
+      const b = term.buffer.active;
+      let end = b.baseY + term.rows - 1;
+      while (end > b.baseY && !b.getLine(end).translateToString(true).trim()) end--;
+      box.textContent = "";
+      box.style.fontSize = term.options.fontSize + "px";
+      if (!b.getLine(end).translateToString(true).trim()) return; // a blank screen
+      for (let y = Math.max(0, end - ROWS + 1); y <= end; y++) box.appendChild(row(b.getLine(y)));
+    };
+    const queue = () => { if (!raf) raf = requestAnimationFrame(draw); };
+    $("term").addEventListener("focusin", () => {
+      if (!term) return;
+      document.body.classList.add("typing");
+      box.classList.remove("hide");
+      if (!sub) sub = term.onRender(queue);
+      queue();
+    });
+    $("term").addEventListener("focusout", () => {
+      document.body.classList.remove("typing");
+      box.classList.add("hide");
+      if (sub) { sub.dispose(); sub = null; }
+    });
   }
 
   function setCtrl(v) {
