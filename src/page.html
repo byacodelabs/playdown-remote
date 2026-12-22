@@ -220,25 +220,12 @@
     font: 12.5px ui-monospace, Menlo, monospace; word-break: break-all;
   }
   .lk small { display: block; margin-top: 5px; color: #8d96a0; font: 12px -apple-system, sans-serif; word-break: normal; }
-  /* Safari 12 has no visualViewport, so the page can't tell how much of it
-     the keyboard covers, and leaving it to iOS to scroll the prompt into view
-     does not work reliably. While you type there, the key bar moves to the
-     top and #echo shows the terminal's last lines (the prompt) over its top
-     rows: both stay above the keyboard, whatever its height. xterm's hidden
-     input sits at the top too, so iOS has nothing to scroll into view. */
+  /* Safari 12 (no visualViewport): xterm's hidden input stays at the top, so
+     iOS has nothing to scroll into view when the keyboard opens. The page
+     makes room for the keyboard itself: see keyboardHeight(). */
   .novv .xterm .xterm-helper-textarea {
     position: fixed !important; top: 0 !important; left: 0 !important;
   }
-  .typing .keybar { order: -1; border-top: none; border-bottom: 1px solid #30363d; }
-  #echo {
-    position: absolute; top: 0; left: 0; right: 0; z-index: 4; pointer-events: none;
-    padding: 4px 4px 6px 8px; background: #161b22; border-bottom: 1px solid #58a6ff;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, .5); color: #e6edf3;
-    font-family: ui-monospace, Menlo, monospace; line-height: 1.25; white-space: pre; overflow: hidden;
-  }
-  #echo:empty { display: none; }
-  #echo div { min-height: 1.25em; }
-  #echo .inv { background: #e6edf3; color: #0d1117; }
   .plain {
     white-space: pre-wrap; word-break: break-all; color: #e6edf3;
     font: 12px ui-monospace, Menlo, monospace; -webkit-user-select: text; user-select: text;
@@ -542,7 +529,6 @@
   <div id="viewTerm">
     <main>
       <div id="term"></div>
-      <div id="echo" class="hide"></div>
       <button id="pasteTip" class="hide">Paste</button>
       <div id="radial" class="hide"><div id="radialHint"></div></div>
       <button id="fab" class="hide" aria-label="Quick actions"></button>
@@ -718,6 +704,17 @@
   // hiding the key bar and the terminal's bottom. Sync the body height to the
   // visual viewport and pin the scroll so everything stays above the keyboard.
   // (Safari 12 has no visualViewport: see the else branch below.)
+  const termFocused = () => !!term && document.activeElement === term.textarea;
+  // Safari 12 has no visualViewport and no other way to measure the keyboard,
+  // so its height comes from a table. That is safe here: the devices that stay
+  // on iOS 12 are a short, closed list with known screens. An iPad's number
+  // includes its shortcut bar, an iPhone's the bar with Done.
+  function keyboardHeight() {
+    const side = Math.abs(window.orientation || 0) === 90;
+    const tall = Math.max(screen.width, screen.height);
+    if (tall >= 1024) return side ? 408 : 313; // iPad
+    return side ? 206 : tall >= 736 ? 270 : 260; // iPhone: Plus, others
+  }
   let vvTimer;
   function syncViewport() {
     clearTimeout(vvTimer);
@@ -733,6 +730,8 @@
         window.scrollTo(0, 0);
         document.body.style.top = Math.round(vv.offsetTop) + "px";
         document.body.style.height = Math.round(vv.height) + "px";
+      } else {
+        document.body.style.height = termFocused() ? `calc(100% - ${keyboardHeight()}px)` : "";
       }
       refit();
       if (view === "chat" && chat.stick) toBottom();
@@ -742,19 +741,21 @@
     visualViewport.addEventListener("resize", syncViewport);
     visualViewport.addEventListener("scroll", syncViewport);
   } else {
-    // See .novv in the CSS. iOS scrolls the page up while the keyboard is
-    // open; put it back once the keyboard is gone.
+    // The terminal's own focus moves the page's bottom edge above the keyboard
+    // and back. Other text boxes are left to iOS, which scrolls the page up to
+    // them: put it back once the keyboard is gone.
     document.body.classList.add("novv");
+    $("term").addEventListener("focusin", syncViewport);
+    $("term").addEventListener("focusout", syncViewport);
+    addEventListener("resize", syncViewport); // turned to the other side
     document.addEventListener("focusout", () => {
       setTimeout(() => {
         const a = document.activeElement;
         if (!a || !/^(INPUT|TEXTAREA)$/.test(a.tagName)) window.scrollTo(0, 0);
       }, 300);
     });
-    // The prompt and the key bar are at the top while typing (see initEcho):
-    // a page scroll would only move them away.
     addEventListener("scroll", () => {
-      if (document.body.classList.contains("typing") && window.pageYOffset) window.scrollTo(0, 0);
+      if (termFocused() && window.pageYOffset) window.scrollTo(0, 0);
     });
   }
 
@@ -793,63 +794,6 @@
       });
     }
     initTouchScroll();
-    initEcho();
-  }
-
-  // Safari 12 while typing (see .novv and #echo in the CSS): the terminal's
-  // last lines, redrawn as it renders, with inverse cells kept so a TUI's own
-  // cursor shows. Rows match the terminal's font, so columns line up.
-  let echoReady = false;
-  function initEcho() {
-    if (window.visualViewport || VIEW_ONLY || echoReady) return;
-    echoReady = true;
-    const box = $("echo"), ROWS = 6;
-    let raf = 0, sub = null;
-    const row = (line) => {
-      const div = document.createElement("div");
-      let run = "", inv = false;
-      const flush = () => {
-        if (!run) return;
-        const s = document.createElement("span");
-        if (inv) s.className = "inv";
-        s.textContent = run;
-        div.appendChild(s);
-        run = "";
-      };
-      for (let x = 0; x < line.length; x++) {
-        const c = line.getCell(x);
-        if (!c || !c.getWidth()) continue; // the second half of a wide character
-        const i = !!c.isInverse();
-        if (i !== inv) { flush(); inv = i; }
-        run += c.getChars() || " ";
-      }
-      flush();
-      return div;
-    };
-    const draw = () => {
-      raf = 0;
-      if (!term) return;
-      const b = term.buffer.active;
-      let end = b.baseY + term.rows - 1;
-      while (end > b.baseY && !b.getLine(end).translateToString(true).trim()) end--;
-      box.textContent = "";
-      box.style.fontSize = term.options.fontSize + "px";
-      if (!b.getLine(end).translateToString(true).trim()) return; // a blank screen
-      for (let y = Math.max(0, end - ROWS + 1); y <= end; y++) box.appendChild(row(b.getLine(y)));
-    };
-    const queue = () => { if (!raf) raf = requestAnimationFrame(draw); };
-    $("term").addEventListener("focusin", () => {
-      if (!term) return;
-      document.body.classList.add("typing");
-      box.classList.remove("hide");
-      if (!sub) sub = term.onRender(queue);
-      queue();
-    });
-    $("term").addEventListener("focusout", () => {
-      document.body.classList.remove("typing");
-      box.classList.add("hide");
-      if (sub) { sub.dispose(); sub = null; }
-    });
   }
 
   function setCtrl(v) {
@@ -2721,7 +2665,12 @@
         // TUI redraw itself at phone width.
         sendResize();
       }
-      requestAnimationFrame(() => { refit(); term.focus(); });
+      requestAnimationFrame(() => {
+        refit();
+        // Safari 12 would take the focus without opening the keyboard, and the
+        // page would make room for one that isn't there: a tap opens it.
+        if (window.visualViewport) term.focus();
+      });
     } catch (e) {
       $("err").textContent = `The terminal could not start in this browser: ${e.message} (tap to hide)`;
       $("err").className = "";
