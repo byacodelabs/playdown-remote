@@ -403,16 +403,21 @@
   .wf .wlist { max-height: 190px; overflow-y: auto; -webkit-overflow-scrolling: touch; margin: 2px 0 0; padding: 5px 8px 5px 30px; border: 1px solid #30363d; border-radius: 7px; background: #010409; font-size: 12px; }
   .wf .wlist li { word-break: break-word; overflow-wrap: anywhere; padding: 1px 0; }
   .wf .wft { border-top: 1px solid #30363d; padding: 7px 10px; font-size: 12px; color: #6e7681; word-break: break-word; overflow-wrap: anywhere; }
-  #wfpill { flex-shrink: 0; display: flex; justify-content: center; padding: 4px 10px 0; }
-  #wfpill button {
-    display: flex; align-items: center; max-width: 100%; padding: 6px 13px; border-radius: 16px; border: 1px solid #30363d;
-    background: #161b22; color: #c9d1d9; font-size: 13px; font-family: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  #runbar { flex-shrink: 0; padding: 4px 10px 0; }
+  #runbar button {
+    display: flex; align-items: center; width: 100%; padding: 8px 12px; border-radius: 9px; border: 1px solid #388bfd;
+    background: #14233b; color: #e6edf3; font-size: 13.5px; font-family: inherit; text-align: left;
   }
-  #wfpill button > * + * { margin-left: 7px; }
+  #runbar button.quiet { border-color: #30363d; background: #161b22; }
+  #runbar button > * + * { margin-left: 8px; }
+  #runbar .hd { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #runbar .dt { flex: 1 1 0; min-width: 0; color: #8d96a0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #runbar .tm, .wsh-ag .tm { flex-shrink: 0; margin-left: auto; padding-left: 8px; color: #8d96a0; font-size: 12.5px; }
+  .tool .now { padding: 0 10px 7px 29px; margin-top: -3px; color: #8d96a0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wsh-wf { display: flex; align-items: center; width: 100%; padding: 10px 4px 6px; border: none; background: none; color: #e6edf3; font-size: 14.5px; font-weight: 700; font-family: inherit; text-align: left; }
   .wsh-wf span { margin-left: auto; padding-left: 8px; color: #8d96a0; font-weight: 400; font-size: 12.5px; flex-shrink: 0; }
   .wsh-ag { display: flex; align-items: flex-start; width: 100%; padding: 7px 4px 7px 10px; border: none; background: none; color: #e6edf3; font-family: inherit; text-align: left; }
-  .wsh-ag .spin { margin-top: 4px; }
+  .wsh-ag .spin, .wsh-ag .dot { margin-top: 4px; }
   .wsh-ag div { margin-left: 9px; min-width: 0; flex: 1; }
   .wsh-ag b { display: block; font-size: 14px; word-break: break-word; overflow-wrap: anywhere; }
   .wsh-ag small { display: block; color: #8d96a0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -562,7 +567,7 @@
     <button id="toBottom" class="hide" aria-label="Jump to latest">↓</button>
     <div id="pend"></div>
     <div id="cerr" class="hide"></div>
-    <div id="wfpill" class="hide"></div>
+    <div id="runbar" class="hide"></div>
     <div id="cbar"><span class="st" id="cst"></span></div>
     <div id="composer">
       <div class="card">
@@ -1287,7 +1292,7 @@
 
   function openSheet(title, kids) {
     closeRadial();
-    wfSheetOpen = false;
+    runSheetOpen = false;
     $("sheetTitle").textContent = title;
     const body = $("sheetBody");
     body.innerHTML = "";
@@ -1298,7 +1303,7 @@
   }
   function closeSheet() {
     histUi = null;
-    wfSheetOpen = false;
+    runSheetOpen = false;
     $("sheet").classList.add("hide");
     $("sheetShade").classList.add("hide");
     if (rec) { try { rec.abort(); } catch (e) { /* already stopped */ } rec = null; }
@@ -1709,13 +1714,16 @@
     if (t.n === "Workflow" && t.wf) return wfNode(t, key);
     const open = chat.opened.has(key) ? true : (chat.opened.has("!" + key) ? false : !!t.todos);
     const box = ce("div", "tool" + (t.s === "err" ? " err" : ""));
+    if (t.id) box.id = "tool-" + t.id;
     const head = ce("div", "th");
-    head.appendChild(t.s === "run" ? ce("span", "spin") : ce("span", "dot " + (t.s === "err" ? "blocked" : "done")));
+    head.appendChild(t.s === "run" ? ce("span", "spin") : ce("span", "dot " + (t.s === "err" ? "blocked" : t.s === "off" ? "" : "done")));
     head.appendChild(ce("span", "vb", t.v || t.n));
     if (t.d) head.appendChild(ce("span", "dt", t.d));
+    if (t.ms >= 1000) head.appendChild(ce("span", "ch", shortDur(t.ms)));
     const hasBody = !!(t.cmd || t.out || t.diff || t.todos || t.plan || t.res || (t.kids && t.kids.length));
     if (hasBody) head.appendChild(ce("span", "ch", open ? "▾" : "▸"));
     box.appendChild(head);
+    if (t.now && !open) box.appendChild(ce("div", "now", t.now));
     if (hasBody && open) {
       const body = ce("div", "tb");
       if (t.cmd) body.appendChild(ce("div", "blk wrap", "$ " + t.cmd));
@@ -1807,7 +1815,7 @@
   }
   setInterval(() => {
     if (view !== "chat") return;
-    const els = document.querySelectorAll("#chatScroll [data-t0]");
+    const els = document.querySelectorAll("#chatScroll [data-t0], #runbar [data-t0], #sheet [data-t0]");
     for (let i = 0; i < els.length; i++) {
       const pre = els[i].getAttribute("data-pre") || "";
       els[i].textContent = pre + (pre ? " · " : "") + shortDur(Math.max(0, Date.now() - Number(els[i].getAttribute("data-t0"))));
@@ -1976,22 +1984,45 @@
     chat.steps[sk] = { count: ev.count || 0, steps: ev.steps || [], tc: q ? q.tc : undefined };
     renderTurnsFrom(0, false);
   }
-  // The pill above the composer while workflows run; tap for every agent.
-  function drawWfPill() {
-    const el = $("wfpill");
-    const wfs = (chat.meta && chat.meta.wfs) || [];
-    if (!wfs.length) { el.className = "hide"; el.innerHTML = ""; if (wfSheetOpen) closeSheet(); return; }
-    let n = 0;
-    wfs.forEach((w) => { n += (w.ag || []).length; });
-    el.className = "";
-    el.innerHTML = "";
-    const b = ce("button", "");
-    b.appendChild(ce("span", "spin"));
-    b.appendChild(ce("span", "", (wfs.length === 1 ? "1 workflow running" : wfs.length + " workflows running") + " · " + n + " agent" + (n === 1 ? "" : "s") + " active"));
-    b.onclick = () => { wfSheetSig = ""; openWfSheet(); };
-    el.appendChild(b);
-    // An open "Running agents" sheet follows along (only when something changed: keeps its scroll).
-    if (wfSheetOpen && JSON.stringify(wfs) !== wfSheetSig) openWfSheet();
+  // The bar above the composer: agents, workflows and commands in the background. Tap for all.
+  function running() {
+    const m = chat.meta || {};
+    const bg = m.bg || [];
+    const r = { wfs: m.wfs || [], agents: bg.filter((x) => x.k === "agent"), cmds: bg.filter((x) => x.k !== "agent") };
+    r.n = r.wfs.length + bg.length;
+    // What it shows, without the clocks (those tick by themselves).
+    r.sig = JSON.stringify([chat.id, r.wfs, bg], (k, v) => (k === "el" ? !!v : v));
+    return r;
+  }
+  const count = (n, what) => n + " " + what + (n === 1 ? "" : "s");
+  const since = (x) => timed("span", "tm", "", startOf("b:" + (x.id || x.nm), x.el), 0);
+  let barSig = "";
+  function drawRunBar() {
+    const el = $("runbar"), r = running();
+    if (!r.n) { el.className = "hide"; el.innerHTML = ""; barSig = ""; if (runSheetOpen) closeSheet(); return; }
+    if (r.sig !== barSig) {
+      barSig = r.sig;
+      const works = r.wfs.length + r.agents.length > 0;
+      let active = 0;
+      r.wfs.forEach((w) => { active += (w.ag || []).length; });
+      const head = [], one = r.agents.length === 1 ? r.agents[0] : null;
+      if (r.wfs.length) head.push(count(r.wfs.length, "workflow") + " running (" + count(active, "agent") + ")");
+      if (r.agents.length) head.push(count(r.agents.length, "agent") + " running");
+      if (r.cmds.length) head.push(count(r.cmds.length, "command") + (works ? "" : " in background"));
+      const names = (r.agents.length ? r.agents : r.wfs.length ? r.wfs : r.cmds).map((x) => x.nm).join(", ");
+      const b = ce("button", works ? "" : "quiet");
+      b.appendChild(works ? ce("span", "spin") : ce("span", "dot done"));
+      b.appendChild(ce("span", "hd", head.join(" · ")));
+      b.appendChild(ce("span", "dt", one ? [one.ty && one.ty !== "general-purpose" ? one.ty : one.nm, one.ln].filter(Boolean).join(" · ") : names));
+      const timer = one || (works ? null : r.cmds.length === 1 ? r.cmds[0] : null);
+      if (timer) b.appendChild(since(timer));
+      b.onclick = () => { runSheetSig = ""; openRunSheet(); };
+      el.className = "";
+      el.innerHTML = "";
+      el.appendChild(b);
+    }
+    // An open list follows along (only when something changed: keeps its scroll).
+    if (runSheetOpen && r.sig !== runSheetSig) openRunSheet();
   }
   // Scroll `el` to the top, just under your pinned message (which covers the top once
   // something of yours is above it).
@@ -2004,36 +2035,38 @@
     if (row.className !== "hide") root.scrollTop -= row.offsetHeight - 8;
     schedulePin();
   }
-  let wfSheetOpen = false, wfSheetSig = "";
-  function openWfSheet() {
-    const wfs = (chat.meta && chat.meta.wfs) || [];
-    const keep = wfSheetOpen ? $("sheet").scrollTop : 0;
-    wfSheetSig = JSON.stringify(wfs);
+  let runSheetOpen = false, runSheetSig = "";
+  function openRunSheet() {
+    const r = running();
+    const keep = runSheetOpen ? $("sheet").scrollTop : 0;
+    runSheetSig = r.sig;
     const kids = [];
-    wfs.forEach((w) => {
+    const row = (mark, name, line, jump, x) => {
+      const n = ce("button", "wsh-ag");
+      n.appendChild(mark);
+      const d = ce("div", "");
+      d.appendChild(ce("b", "", name));
+      d.appendChild(ce("small", "", line));
+      n.appendChild(d);
+      if (x) n.appendChild(since(x));
+      n.onclick = jump;
+      kids.push(n);
+    };
+    const to = (id) => () => { closeSheet(); jumpTo(document.getElementById(id)); };
+    r.wfs.forEach((w) => {
       w.ag = w.ag || [];
-      const jump = () => {
-        closeSheet();
-        jumpTo(document.getElementById("wf-" + w.id));
-      };
+      const jump = to("wf-" + w.id);
       const h = ce("button", "wsh-wf", w.nm);
       h.appendChild(ce("span", "", w.ag.length + " active"));
       h.onclick = jump;
       kids.push(h);
       if (!w.ag.length) kids.push(ce("div", "wsh-ag", "Between agents…"));
-      w.ag.forEach((a) => {
-        const r = ce("button", "wsh-ag");
-        r.appendChild(ce("span", "spin"));
-        const d = ce("div", "");
-        d.appendChild(ce("b", "", a[0]));
-        d.appendChild(ce("small", "", a[1]));
-        r.appendChild(d);
-        r.onclick = jump;
-        kids.push(r);
-      });
+      w.ag.forEach((a) => row(ce("span", "spin"), a[0], a[1], jump));
     });
-    openSheet("Running agents", kids);
-    wfSheetOpen = true;
+    r.agents.forEach((a) => row(ce("span", "spin"), a.nm, [a.ty, a.ln].filter(Boolean).join(" · "), to("tool-" + a.id), a));
+    r.cmds.forEach((c) => row(ce("span", "dot done"), c.nm, "command", to("tool-" + c.id), c));
+    openSheet("Running in the background", kids);
+    runSheetOpen = true;
     $("sheet").scrollTop = keep;
   }
 
@@ -2575,7 +2608,7 @@
     chat.stick = first || nearBottom();
     drawPending(false);
     drawBar();
-    drawWfPill();
+    drawRunBar();
     renderTurnsFrom(from, true);
     renderHeader();
     if (chat.stick) requestAnimationFrame(toBottom); // after the layout settles
@@ -2591,7 +2624,7 @@
     if (chat.id !== id) {
       chat.id = id; chat.turns = []; chat.nodes = []; chat.meta = null; chat.pending = []; chat.offset = 0;
       chat.seen = false; chat.wait = true; chat.opened = new Set(); chat.steps = {}; chat.asked = {}; chat.starts = {}; pendSig = "";
-      drawWfPill();
+      drawRunBar();
       $("pinRow").className = "hide";
       chat.files = []; drawChips();
       $("cin").value = drafts[id] || "";
