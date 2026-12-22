@@ -810,19 +810,25 @@
   // Scroll the terminal by N lines.
   // - App captures the mouse (Claude Code, tmux w/ mouse, herdr): SGR wheel
   //   reports at the touch position, batched per animation frame into ONE
-  //   message — one input read, one repaint (a flood of single reports is a
-  //   redraw storm that garbles TUIs).
-  // - Alt-screen without mouse (plain tmux, less): arrow keys — the alt
+  //   message: one input read, one repaint (a flood of single reports is a
+  //   redraw storm that garbles TUIs). A batch holds at most WHEEL_STEP
+  //   reports and the rest waits for the next frame, so a fast drag scrolls
+  //   at an even pace, and as far as the finger went, instead of in jumps.
+  //   A backlog past WHEEL_BACKLOG is stale and dropped.
+  // - Alt-screen without mouse (plain tmux, less): arrow keys - the alt
   //   buffer has no scrollback, scrollLines would be a no-op.
   // - Plain shells: local scrollback via scrollLines.
+  const WHEEL_STEP = 4, WHEEL_BACKLOG = 16;
   let wheelAcc = 0, wheelPos = [1, 1], wheelRaf = 0;
   function flushWheel() {
     wheelRaf = 0;
-    const n = Math.max(-4, Math.min(4, wheelAcc));
-    wheelAcc = 0;
+    wheelAcc = Math.max(-WHEEL_BACKLOG, Math.min(WHEEL_BACKLOG, wheelAcc));
+    const n = Math.max(-WHEEL_STEP, Math.min(WHEEL_STEP, wheelAcc));
+    wheelAcc -= n;
     if (!n) return;
     const btn = n > 0 ? 65 : 64; // 65 = wheel down, 64 = wheel up
     sendRaw(`\x1b[<${btn};${wheelPos[0]};${wheelPos[1]}M`.repeat(Math.abs(n)));
+    if (wheelAcc) wheelRaf = requestAnimationFrame(flushWheel);
   }
   function scrollTerm(lines, x, y) {
     if (!lines) return;
@@ -839,12 +845,18 @@
     }
   }
 
-  // Touch scrolling — xterm.js has no working touch scroll on iOS (touches
-  // land on the screen layer, not the scrollable viewport). Translate drags
-  // into scrollTerm, with a light momentum flick.
+  // Touch scrolling - xterm.js has no working touch scroll on iOS (touches
+  // land on the screen layer, not the scrollable viewport). Drags turn into
+  // scrollTerm, and a flick glides on and slows down the way a native scroll
+  // does: the speed comes from the last 100 ms of the drag (a finger that
+  // rests before lifting doesn't flick), and it decays per millisecond at
+  // iOS's own rate, so a slow device glides as far as a fast one. The
+  // terminal still moves a whole line at a time: xterm draws rows.
+  const DECEL = 0.998; // per ms, UIScrollView's normal deceleration
   function initTouchScroll() {
     const el = $("term");
-    let lastY = null, lastT = 0, lastX = 0, acc = 0, velocity = 0, glide = 0;
+    let lastY = null, lastX = 0, acc = 0, glide = 0;
+    let track = []; // [time, y] of the last ~100 ms of the drag
     let startX = 0, startY = 0, startT = 0, moved = false;
     let hold = 0, held = false; // a still finger for HOLD_MS shows Paste
     const cell = () => el.clientHeight / term.rows;
@@ -855,10 +867,12 @@
     el.addEventListener("touchstart", (e) => {
       lastY = e.touches[0].clientY;
       lastX = e.touches[0].clientX;
-      lastT = e.timeStamp;
       startX = lastX; startY = lastY; startT = e.timeStamp; moved = false;
-      acc = 0; velocity = 0;
+      track = [[e.timeStamp, lastY]];
+      acc = 0;
+      // A touch stops a glide at once, queued wheel reports included.
       cancelAnimationFrame(glide);
+      wheelAcc = 0;
       clearTimeout(hold);
       held = false;
       if (!VIEW_ONLY && e.touches.length === 1) {
@@ -871,9 +885,9 @@
       const t = e.touches[0];
       if (Math.abs(t.clientX - startX) + Math.abs(t.clientY - startY) > 10) { moved = true; clearTimeout(hold); }
       const dy = lastY - t.clientY;
-      const dt = Math.max(1, e.timeStamp - lastT);
-      velocity = dy / dt;
-      lastY = t.clientY; lastX = t.clientX; lastT = e.timeStamp;
+      lastY = t.clientY; lastX = t.clientX;
+      track.push([e.timeStamp, lastY]);
+      while (track.length > 2 && e.timeStamp - track[0][0] > 100) track.shift();
       acc += dy;
       const lines = Math.trunc(acc / cell());
       if (lines) {
@@ -887,7 +901,7 @@
       lastY = null;
       clearTimeout(hold);
       // A hold ends here: the Paste bubble stays up, nothing else happens.
-      if (held) { held = false; velocity = 0; e.preventDefault(); return; }
+      if (held) { held = false; e.preventDefault(); return; }
       // Quick tap on a mouse-capturing TUI → forward as ONE click (switch
       // herdr/tmux tabs, pick list rows). preventDefault stops iOS from
       // synthesizing mousedown/mouseup afterwards — xterm would translate
@@ -897,22 +911,27 @@
         const r = el.getBoundingClientRect();
         sendTap(startX - r.left, startY - r.top);
         term.focus(); // preventDefault also suppressed the focus click
-        velocity = 0;
         return;
       }
-      // Momentum only for LOCAL scrollback — gliding into a TUI would spray
-      // wheel/arrow input and garble it.
-      if (mouseOn() || altScreen()) { velocity = 0; return; }
-      let v = velocity * 16; // px per frame
-      velocity = 0;
-      const x = lastX - el.getBoundingClientRect().left;
-      const step = () => {
-        if (Math.abs(v) < 1) return;
-        acc += v;
+      // No glide where scrolling means arrow keys: they would move a cursor
+      // or a selection on and on. Wheel reports and local scrollback glide.
+      if (altScreen() && !mouseOn()) return;
+      const first = track[0], last = track[track.length - 1];
+      const span = last[0] - first[0];
+      if (!moved || span <= 0 || e.timeStamp - last[0] > 80) return;
+      let v = Math.max(-4, Math.min(4, (first[1] - last[1]) / span)); // px per ms
+      const [x, y] = rel(e.changedTouches[0]);
+      const sid = current;
+      let prev = 0;
+      const step = (now) => {
+        if (current !== sid || view !== "term" || !term) return; // left the terminal
+        const dt = prev ? Math.min(50, now - prev) : 16;
+        prev = now;
+        acc += v * dt;
+        v *= Math.pow(DECEL, dt);
         const lines = Math.trunc(acc / cell());
-        if (lines) { scrollTerm(lines, x, el.clientHeight / 2); acc -= lines * cell(); }
-        v *= 0.92;
-        glide = requestAnimationFrame(step);
+        if (lines) { scrollTerm(lines, x, y); acc -= lines * cell(); }
+        glide = Math.abs(v) > 0.03 ? requestAnimationFrame(step) : 0;
       };
       glide = requestAnimationFrame(step);
     }, { passive: false });
