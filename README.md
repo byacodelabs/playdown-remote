@@ -115,6 +115,11 @@ at once and its pairing is void. On the phone, **Forget** under the session
 list does the same for that device. Up to 12 devices can be paired, and one
 that has not come back for 400 days is forgotten.
 
+If the list cannot be saved (a full disk, a folder that cannot be written), the
+companion says so and tries again every 30 seconds. A removed device stays out
+while the companion runs, but until the list is saved a restart would let it
+in again.
+
 Pairing only exists on the HTTPS address. On the plain `http://` addresses the
 page takes the link of the current run, as before.
 

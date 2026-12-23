@@ -2921,6 +2921,9 @@
 
   function renderList() {
     const root = $("viewList");
+    // The code form stays as it is while it is on screen: drawing it again
+    // would drop what was typed and close the keyboard.
+    if (gate === "pair" && pairEls && root.contains(pairEls.input)) return notePair();
     root.innerHTML = "";
     if (gate === "pair") return drawPair(root);
     // The list below is what the computer said last: say that it is out of reach.
@@ -3125,22 +3128,25 @@
   });
   addEventListener("appinstalled", closeHint);
 
-  // The computer runs another version than this page: the phone kept the page
-  // of the version before, or the page stayed open across an update. Load the
-  // new one, once: if it is still the old page after that, the new one will
-  // come by itself on a later visit.
+  // The computer runs with another mode or version than this page was made
+  // with. A paired page comes back by itself after a restart, so nobody loads
+  // it again: it would go on showing keys the computer now ignores, or hide
+  // them although typing is allowed. Load the page again, once: when that
+  // does not help, the page as it is beats loading forever.
   const RELOADED = "playdown-remote.reloaded";
-  function stalePage(version) {
-    if (!version) return false; // a companion from before 0.7 does not say
+  function stalePage(version, viewOnly) {
+    const said = version + "|" + viewOnly;
     let tried = "";
     try { tried = sessionStorage.getItem(RELOADED) || ""; } catch (e) { /* private mode */ }
-    if (version === VERSION) {
+    // A companion from before 0.7 says neither: nothing to compare.
+    const same = (!version || version === VERSION) && (typeof viewOnly !== "boolean" || viewOnly === VIEW_ONLY);
+    if (same) {
       if (tried) { try { sessionStorage.removeItem(RELOADED); } catch (e) { /* private mode */ } }
       return false;
     }
-    if (tried === version) return false;
-    // Cannot remember that it tried: better an old page than loading forever.
-    try { sessionStorage.setItem(RELOADED, version); } catch (e) { return false; }
+    if (tried === said) return false;
+    // Cannot remember that it tried: do not start.
+    try { sessionStorage.setItem(RELOADED, said); } catch (e) { return false; }
     location.reload();
     return true;
   }
@@ -3172,13 +3178,24 @@
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* it stays */ }
   }
 
+  // Looking again in a moment. One at a time: a second one would end in a
+  // second connection.
+  let enterTimer = 0, enterRun = 0;
+  function enterSoon() {
+    clearTimeout(enterTimer);
+    enterTimer = setTimeout(enter, 2000);
+  }
+
   // Ask the computer whether it knows this device, then connect or ask for a code.
   async function enter() {
+    clearTimeout(enterTimer);
+    const run = ++enterRun;
     let r = null, info = null;
     try {
       r = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" });
       if (r.status === 200) info = await r.json();
     } catch (e) { /* not reachable, or not our computer answering */ }
+    if (run !== enterRun) return; // a later look took over
     if (info && info.device) {
       device = info.device; way = "device"; gate = ""; justPaired = false;
       dropLinkCode();
@@ -3190,7 +3207,7 @@
         justPaired = false;
         return showPair("This browser did not keep the pairing. Allow cookies for this page (private browsing does not keep them), then pair again.");
       }
-      if (device) return showPair("This device was removed in Playdown. Pair it again to continue.");
+      if (device) return showPair("This device was removed on your computer. Pair it again to continue.");
       const code = linkCode;
       return showPair("", code);
     }
@@ -3202,13 +3219,15 @@
     }
     gate = "unreachable";
     if (view === "list") renderList();
-    setTimeout(enter, 2000);
+    enterSoon();
   }
 
   // Leave whatever was open and ask for a code. `code`: one to try right away.
   function showPair(note, code) {
     way = ""; device = null; gate = "pair"; pairNote = note || "";
     sessions = []; current = null;
+    // No look is due any more: what it finds would only draw this form again.
+    clearTimeout(enterTimer);
     if (ws) { ws.onclose = null; try { ws.close(); } catch (e) { /* already closed */ } }
     $("conn").classList.remove("up");
     if (view === "term" || view === "chat") goBack(); else renderList();
@@ -3233,14 +3252,22 @@
       if (digits.length === 6) submitPair(digits);
     };
     button.onclick = () => submitPair(input.value);
-    const kids = [el("h2", { textContent: "Pair this device" })];
-    if (pairNote) kids.push(el("p", { className: "why", textContent: pairNote }));
-    kids.push(
-      el("p", { textContent: "In Playdown on your computer, open Settings → Remote → Pair a device, then type the 6-digit code here." }),
-      input, button, msg);
-    root.appendChild(el("div", { className: "pair" }, kids));
-    pairEls = { input: input, button: button, msg: msg };
+    const why = el("p", { className: "why" });
+    root.appendChild(el("div", { className: "pair" }, [
+      el("h2", { textContent: "Pair this device" }),
+      why,
+      el("p", { textContent: "On your computer, open pairing: in Playdown under Settings → Remote → Pair a device, or type pair in the terminal where playdown-remote runs. Then type the 6-digit code here." }),
+      input, button, msg,
+    ]));
+    pairEls = { input: input, button: button, msg: msg, why: why };
     button.disabled = pairBusy;
+    notePair();
+  }
+
+  // Why this device is asked to pair, above the code field.
+  function notePair() {
+    pairEls.why.textContent = pairNote;
+    pairEls.why.style.display = pairNote ? "" : "none";
   }
 
   async function submitPair(code) {
@@ -3269,15 +3296,15 @@
     const err = j && j.error;
     pairEls.msg.textContent =
       err === "wrong_code" && j.left > 0 ? `That code is not right. ${j.left} ${j.left === 1 ? "try" : "tries"} left.`
-      : err === "wrong_code" ? "Too many wrong codes. Press Pair a device in Playdown again for a new one."
-      : err === "closed" ? "Pairing is not open. Press Pair a device in Playdown first."
-      : err === "full" ? "Too many devices are paired. Remove one in Playdown first."
+      : err === "wrong_code" ? "Too many wrong codes. Open pairing on your computer again for a new code."
+      : err === "closed" ? "Pairing is not open. Open it on your computer first."
+      : err === "full" ? "Too many devices are paired. Remove one on your computer first."
       : UNREACHABLE;
     if (err === "wrong_code") { pairEls.input.value = ""; pairEls.input.focus(); }
   }
 
   async function forget() {
-    if (!confirm("Forget this device? It will need a new code from Playdown to come back.")) return;
+    if (!confirm("Forget this device? It will need a new code from your computer to come back.")) return;
     let r = null;
     try { r = await fetch("/api/unpair", { method: "POST", credentials: "same-origin", cache: "no-store" }); } catch (e) { /* not reachable */ }
     if (r && (r.status === 204 || r.status === 401)) return showPair("");
@@ -3298,7 +3325,7 @@
     ws.onclose = async () => {
       $("conn").classList.remove("up");
       // A paired device asks the computer first: it may have been removed there.
-      if (way === "device") { setTimeout(enter, 2000); return; }
+      if (way === "device") { enterSoon(); return; }
       // Refused before it ever opened: either the server is down (keep
       // retrying) or this link is from an earlier run - the token changes on
       // every start, so retrying would spin on "Connecting…" forever.
@@ -3316,7 +3343,7 @@
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
       if (ev.ev === "hello") {
-        if (stalePage(ev.version)) return;
+        if (stalePage(ev.version, ev.view_only)) return;
         tsHost = ev.tailscale || "";
         // Renamed on the computer since this page last asked.
         if (device && ev.device && ev.device !== device.name) {

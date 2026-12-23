@@ -8,7 +8,7 @@
 use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,8 @@ pub const MAX_DEVICES: usize = 12;
 const FORGET_AFTER: u64 = 400 * 24 * 3600;
 /// `seen` goes to the file at most this often per device.
 const SEEN_SAVE_EVERY: u64 = 600;
+/// A write that failed is tried again this often.
+const RETRY_SAVE_EVERY: u64 = 30;
 const NAME_MAX: usize = 40;
 
 pub fn now() -> u64 {
@@ -66,6 +68,17 @@ struct Inner {
     /// `seen` as the file has it.
     saved_seen: HashMap<String, u64>,
     stamp: Option<Stamp>,
+    /// Removed in this run. They stay out until a restart, whatever the file
+    /// says: a removal that could not be saved has to hold all the same.
+    revoked: HashSet<String>,
+    /// The file that is there now is not ours to read: a later version wrote
+    /// it, or it is damaged. It appeared while we run, so something else is
+    /// using it, and it is never written over.
+    foreign: bool,
+    /// Why the list in memory is not in the file, when it is not.
+    unsaved: Option<String>,
+    /// When a write that failed is tried again.
+    retry_at: u64,
 }
 
 pub struct Devices {
@@ -148,6 +161,29 @@ fn render(list: &[Device]) -> String {
     text
 }
 
+/// What is at the file's place.
+enum OnDisk {
+    Nothing,
+    /// A list of this version, and the text it was read from.
+    Ours(Vec<Device>, String),
+    /// Something we cannot read: damaged, not text, no permission, or written
+    /// by a later version.
+    NotOurs,
+}
+
+fn read_file(path: &Path) -> OnDisk {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return OnDisk::Nothing,
+        Err(_) => return OnDisk::NotOurs,
+    };
+    let Ok(text) = String::from_utf8(bytes) else { return OnDisk::NotOurs };
+    match parse(&text, now()) {
+        Some(list) => OnDisk::Ours(list, text),
+        None => OnDisk::NotOurs,
+    }
+}
+
 fn stamp_of(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
@@ -178,32 +214,42 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 
 impl Devices {
     /// Read the list at `path`. No file is an empty list. A file that cannot
-    /// be read is put aside, not written over.
+    /// be read (damaged, not text, or from a later version) is put aside, not
+    /// written over.
     pub fn load(path: PathBuf) -> Arc<Devices> {
         let mut list = Vec::new();
         let mut rewrite = false;
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            match parse(&text, now()) {
-                Some(found) => {
-                    // Forgotten or broken entries leave the file as well.
-                    rewrite = render(&found) != text;
-                    list = found;
-                }
-                None => {
-                    let aside = path.with_extension("json.unreadable");
-                    let _ = std::fs::rename(&path, &aside);
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[devices] {} could not be read; it was moved to {}",
-                        path.display(),
-                        aside.display()
-                    );
-                }
+        match read_file(&path) {
+            OnDisk::Nothing => {}
+            OnDisk::Ours(found, text) => {
+                // Forgotten or broken entries leave the file as well.
+                rewrite = render(&found) != text;
+                list = found;
+            }
+            OnDisk::NotOurs => {
+                let aside = path.with_extension("json.unreadable");
+                let moved = std::fs::rename(&path, &aside).is_ok();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[devices] {} could not be read; {} {}",
+                    path.display(),
+                    if moved { "it was moved to" } else { "it could not be moved to" },
+                    aside.display()
+                );
             }
         }
         let saved_seen = list.iter().map(|d| (d.id.clone(), d.seen)).collect();
         let devices = Arc::new(Devices {
-            inner: Mutex::new(Inner { list, live: HashMap::new(), saved_seen, stamp: stamp_of(&path) }),
+            inner: Mutex::new(Inner {
+                list,
+                live: HashMap::new(),
+                saved_seen,
+                stamp: stamp_of(&path),
+                revoked: HashSet::new(),
+                foreign: false,
+                unsaved: None,
+                retry_at: 0,
+            }),
             path,
             removed: broadcast::channel(16).0,
             changed: Notify::new(),
@@ -214,39 +260,94 @@ impl Devices {
         devices
     }
 
-    fn save(&self, inner: &mut Inner) {
-        match write_private(&self.path, &render(&inner.list)) {
+    /// Write the list to the file. `false`: it is not there, and `unsaved`
+    /// says why. Whoever shows the list is woken when that changes.
+    fn save(&self, inner: &mut Inner) -> bool {
+        let result = if inner.foreign {
+            Err(format!(
+                "{} is not a file of this version (a later one wrote it, or it is damaged) and is left alone",
+                self.path.display()
+            ))
+        } else {
+            write_private(&self.path, &render(&inner.list))
+                .map_err(|e| format!("could not write {}: {e}", self.path.display()))
+        };
+        let was_saved = inner.unsaved.is_none();
+        match result {
             Ok(()) => {
                 inner.saved_seen = inner.list.iter().map(|d| (d.id.clone(), d.seen)).collect();
                 inner.stamp = stamp_of(&self.path);
+                inner.unsaved = None;
             }
-            Err(e) => {
-                let _ = writeln!(std::io::stderr(), "[devices] could not write {}: {e}", self.path.display());
+            Err(why) => {
+                // Said once per reason, not on every try.
+                if inner.unsaved.as_deref() != Some(why.as_str()) {
+                    let _ = writeln!(std::io::stderr(), "[devices] {why}");
+                }
+                inner.unsaved = Some(why);
+                inner.retry_at = now() + RETRY_SAVE_EVERY;
             }
         }
+        if was_saved != inner.unsaved.is_none() {
+            self.changed.notify_one();
+        }
+        inner.unsaved.is_none()
+    }
+
+    fn refresh(&self, inner: &mut Inner) {
+        self.refresh_at(inner, now());
     }
 
     /// Take the file's list over when something else wrote it: a second
     /// companion on another port shares the file (and, in the browser, the
-    /// cookie). What it removed is closed here too.
-    fn refresh(&self, inner: &mut Inner) {
+    /// cookie). What it removed is closed here too. And try a write that
+    /// failed again, now and then.
+    fn refresh_at(&self, inner: &mut Inner, at: u64) {
         let stamp = stamp_of(&self.path);
-        if stamp == inner.stamp {
-            return;
+        if stamp != inner.stamp {
+            inner.stamp = stamp;
+            self.follow(inner);
         }
-        inner.stamp = stamp;
-        let found = match std::fs::read_to_string(&self.path) {
-            Ok(text) => match parse(&text, now()) {
-                Some(found) => found,
-                None => return, // not ours to read: keep what we have
-            },
-            Err(_) => Vec::new(), // the file was deleted
+        if inner.unsaved.is_some() && !inner.foreign && at >= inner.retry_at {
+            self.save(inner);
+        }
+    }
+
+    /// The file changed under us.
+    fn follow(&self, inner: &mut Inner) {
+        let mut found = match read_file(&self.path) {
+            OnDisk::Nothing => Vec::new(), // deleted: every device is forgotten
+            OnDisk::Ours(found, _) => found,
+            OnDisk::NotOurs => {
+                // Keep what we have, and leave the file to whoever wrote it.
+                if !inner.foreign {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[devices] {} changed into something this version cannot read; it is left alone",
+                        self.path.display()
+                    );
+                }
+                inner.foreign = true;
+                return;
+            }
         };
+        inner.foreign = false;
+        // What was removed here stays out, also when the file still has it:
+        // then our removal never reached the file, and it is written again.
+        let listed = found.len();
+        found.retain(|d| !inner.revoked.contains(&d.id));
+        let file_is_behind = found.len() != listed;
         for gone in inner.list.iter().filter(|d| !found.iter().any(|f| f.id == d.id)) {
             let _ = self.removed.send(gone.id.clone());
         }
         inner.saved_seen = found.iter().map(|d| (d.id.clone(), d.seen)).collect();
         inner.list = found;
+        if file_is_behind {
+            self.save(inner);
+        } else {
+            // The list in memory is the file's again.
+            inner.unsaved = None;
+        }
         self.changed.notify_one();
     }
 
@@ -317,6 +418,7 @@ impl Devices {
         let at = inner.list.iter().position(|d| d.id == id)?;
         let info = Self::info(&inner, &inner.list[at]);
         inner.list.remove(at);
+        inner.revoked.insert(id.to_string());
         self.save(&mut inner);
         let _ = self.removed.send(id.to_string());
         self.changed.notify_one();
@@ -330,6 +432,30 @@ impl Devices {
         let mut all: Vec<DeviceInfo> = inner.list.iter().map(|d| Self::info(&inner, d)).collect();
         all.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
         all
+    }
+
+    /// Why the list is not in the file, when it is not: a full disk, a folder
+    /// that cannot be written, a file of a later version. Until it is saved, a
+    /// restart brings back the list as the file has it, so a device removed
+    /// now would be let in again.
+    pub fn unsaved(&self) -> Option<String> {
+        self.inner.lock().unwrap().unsaved.clone()
+    }
+
+    /// Look at the file now. Called every few seconds: a device that another
+    /// companion removed is cut without waiting for its next request, and a
+    /// write that failed is tried again. Costs nothing while no device is
+    /// connected and everything is saved.
+    pub fn poll(&self) {
+        self.poll_at(now());
+    }
+
+    fn poll_at(&self, at: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.live.is_empty() && inner.unsaved.is_none() {
+            return;
+        }
+        self.refresh_at(&mut inner, at);
     }
 
     /// Ids of devices as they are removed. Subscribe before `connect`, so a
@@ -590,6 +716,120 @@ mod tests {
         assert_eq!(ours.verify(&cookie), None);
         assert_eq!(removals.try_recv().ok(), Some(info.id));
         assert_eq!(ours.snapshot().into_iter().map(|d| d.id).collect::<Vec<_>>(), [mine.id]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_put_aside_too() {
+        let file = TempFile::new();
+        std::fs::create_dir_all(file.0.parent().unwrap()).unwrap();
+        let bytes = [0xff, 0xfe, b'{', 0x80, b'}'];
+        std::fs::write(&file.0, bytes).unwrap();
+        let devices = Devices::load(file.0.clone());
+        assert!(devices.snapshot().is_empty());
+        let aside = file.0.with_extension("json.unreadable");
+        assert_eq!(std::fs::read(&aside).unwrap(), bytes);
+        devices.add("iPhone").unwrap();
+        assert_eq!(devices.unsaved(), None);
+        assert_eq!(std::fs::read(&aside).unwrap(), bytes);
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_saved_holds_is_reported_and_is_saved_later() {
+        let file = TempFile::new();
+        let dir = file.0.parent().unwrap().to_path_buf();
+        let devices = Devices::load(file.0.clone());
+        let (info, cookie) = devices.add("Lost phone").unwrap();
+        assert_eq!(devices.unsaved(), None);
+        let _open = devices.connect(&info.id).unwrap();
+
+        set_mode(&dir, 0o500); // the folder cannot be written any more
+        assert_eq!(devices.revoke(&info.id).map(|d| d.name), Some("Lost phone".to_string()));
+        let why = devices.unsaved();
+        set_mode(&dir, 0o700);
+        assert!(why.as_deref().unwrap_or("").contains("could not write"), "{why:?}");
+        // Out for this run, although the file still lists it.
+        assert_eq!(devices.verify(&cookie), None);
+        assert!(std::fs::read_to_string(&file.0).unwrap().contains(&info.id));
+
+        // Not tried again right away, then saved once the folder can be written.
+        devices.poll_at(now());
+        assert!(devices.unsaved().is_some());
+        devices.poll_at(now() + RETRY_SAVE_EVERY);
+        assert_eq!(devices.unsaved(), None);
+        assert!(!std::fs::read_to_string(&file.0).unwrap().contains(&info.id));
+        assert_eq!(Devices::load(file.0.clone()).verify(&cookie), None);
+    }
+
+    #[test]
+    fn a_removed_device_stays_out_when_the_file_brings_it_back() {
+        let file = TempFile::new();
+        let dir = file.0.parent().unwrap().to_path_buf();
+        let ours = Devices::load(file.0.clone());
+        let (info, cookie) = ours.add("Lost phone").unwrap();
+        let theirs = Devices::load(file.0.clone()); // a second companion, which knows the device
+        set_mode(&dir, 0o500);
+        ours.revoke(&info.id);
+        set_mode(&dir, 0o700);
+        // The other one writes the file, with the device still in it.
+        theirs.add("iPad").unwrap();
+        assert!(std::fs::read_to_string(&file.0).unwrap().contains(&info.id));
+        // Here it stays out, and the file is put right.
+        assert_eq!(ours.verify(&cookie), None);
+        assert!(!std::fs::read_to_string(&file.0).unwrap().contains(&info.id));
+        assert_eq!(ours.unsaved(), None);
+        assert_eq!(ours.snapshot().len(), 1);
+        // Which the other one follows.
+        assert_eq!(theirs.verify(&cookie), None);
+    }
+
+    #[test]
+    fn a_file_that_turns_unreadable_while_we_run_is_left_alone() {
+        let file = TempFile::new();
+        let devices = Devices::load(file.0.clone());
+        let (first, _) = devices.add("iPhone").unwrap();
+        for later in [r#"{"v":2,"devices":[{"from":"a later version"}]}"#.as_bytes(), &[0xff, 0xfe, 0x80][..]] {
+            std::fs::write(&file.0, later).unwrap();
+            // Still known here, and a change here does not touch the file.
+            assert_eq!(devices.snapshot().len(), 1);
+            assert!(devices.rename(&first.id, "Renamed"));
+            assert_eq!(std::fs::read(&file.0).unwrap(), later);
+            assert!(devices.unsaved().unwrap_or_default().contains("left alone"));
+            // Not written over by a later try either.
+            devices.poll_at(now() + RETRY_SAVE_EVERY);
+            assert_eq!(std::fs::read(&file.0).unwrap(), later);
+        }
+        // A file of ours again is followed as before.
+        std::fs::write(&file.0, json!({ "v": 1, "devices": [entry("1111111111111111", now())] }).to_string()).unwrap();
+        assert_eq!(devices.snapshot().into_iter().map(|d| d.id).collect::<Vec<_>>(), ["1111111111111111"]);
+        assert_eq!(devices.unsaved(), None);
+    }
+
+    #[test]
+    fn a_device_the_other_companion_removed_is_cut_without_a_request() {
+        let file = TempFile::new();
+        let ours = Devices::load(file.0.clone());
+        let theirs = Devices::load(file.0.clone());
+        let (first, _) = ours.add("iPhone").unwrap();
+        let mut removals = ours.removals();
+        // Nobody connected and all saved: looking costs nothing and finds nothing.
+        theirs.revoke(&first.id);
+        ours.poll();
+        assert!(removals.try_recv().is_err());
+        assert!(ours.contains(&first.id));
+
+        // The next use of the list follows the file, as before.
+        let (info, _) = ours.add("iPad").unwrap();
+        assert_eq!(removals.try_recv().ok(), Some(first.id));
+        let _open = ours.connect(&info.id).unwrap();
+        theirs.revoke(&info.id);
+        ours.poll();
+        assert_eq!(removals.try_recv().ok(), Some(info.id.clone()));
+        assert!(!ours.contains(&info.id));
     }
 
     #[tokio::test]
