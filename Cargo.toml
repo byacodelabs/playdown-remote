@@ -1,6 +1,6 @@
 [package]
 name = "playdown-remote"
-version = "0.6.0"
+version = "0.7.0"
 description = "Remote access companion for Playdown — control your terminal sessions and agents from a phone browser"
 authors = ["z-alamsyah"]
 license = "MIT"
