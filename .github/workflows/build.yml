@@ -1,0 +1,66 @@
+name: Build the binary
+
+# One platform's binary, kept as the workflow artifact bin-<name>. Called by
+# release.yml (every release) and extra.yml (platforms built on request).
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      name:
+        type: string
+        required: true
+      version: # goes in the file name: the tag, or "dry-run"
+        type: string
+        required: true
+      ref: # what to build; empty = the commit the workflow runs on
+        type: string
+        default: ""
+
+# Third-party code runs here (see release.yml): read-only is enough.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # Pinned on master, not on the action's `stable` branch: that branch is
+      # regenerated (force-pushed) on every upstream change.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ inputs.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ inputs.name }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ inputs.target }}
+
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          ASSET="playdown-remote-${VERSION}-${{ inputs.name }}.tar.gz"
+          tar -C "target/${{ inputs.target }}/release" -czf "$ASSET" playdown-remote
+          shasum -a 256 "$ASSET" > "$ASSET.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ inputs.name }}
+          path: playdown-remote-*
+          if-no-files-found: error
+          retention-days: 7

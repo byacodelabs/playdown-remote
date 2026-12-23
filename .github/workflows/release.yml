@@ -18,63 +18,28 @@ on:
 permissions:
   contents: read
 
-env:
-  # The version in the asset names: the tag, or "dry-run".
-  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
-
 jobs:
+  # Intel Macs are not part of a release: extra.yml builds them on request.
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest # Apple Silicon
+          - runner: macos-latest # Apple Silicon
             target: aarch64-apple-darwin
             name: darwin-arm64
-          - platform: macos-latest # Intel binary, cross-compiled on arm
-            target: x86_64-apple-darwin
-            name: darwin-x64
-          - platform: ubuntu-22.04
+          - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             name: linux-x64
-          - platform: ubuntu-22.04-arm # Jetson & friends
+          - runner: ubuntu-22.04-arm # Jetson & friends
             target: aarch64-unknown-linux-gnu
             name: linux-arm64
-
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      # Pinned on master, not on the action's `stable` branch: that branch is
-      # regenerated (force-pushed) on every upstream change.
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.name }}
-
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package
-        run: |
-          ASSET="playdown-remote-${VERSION}-${{ matrix.name }}.tar.gz"
-          tar -C "target/${{ matrix.target }}/release" -czf "$ASSET" playdown-remote
-          shasum -a 256 "$ASSET" > "$ASSET.sha256"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bin-${{ matrix.name }}
-          path: playdown-remote-*
-          if-no-files-found: error
-          retention-days: 7
+    uses: ./.github/workflows/build.yml
+    with:
+      runner: ${{ matrix.runner }}
+      target: ${{ matrix.target }}
+      name: ${{ matrix.name }}
+      version: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
 
   # Runs only for a version tag, after every build has succeeded, so a failed
   # build leaves no release behind. Creates (or reuses) the draft, uploads
@@ -127,7 +92,7 @@ jobs:
           # Every platform present, or no publish.
           names=$(gh api "repos/$REPO/releases/$id/assets?per_page=100" --jq '.[].name')
           missing=0
-          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+          for p in darwin-arm64 linux-x64 linux-arm64; do
             for ext in tar.gz tar.gz.sha256; do
               grep -qx "playdown-remote-$TAG-$p.$ext" <<<"$names" \
                 || { echo "missing asset: playdown-remote-$TAG-$p.$ext"; missing=1; }
