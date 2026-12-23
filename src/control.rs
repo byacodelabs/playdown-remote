@@ -80,9 +80,23 @@ fn pairing_closed_event(reason: &str) -> Value {
     json!({ "event": "pairing", "open": false, "reason": reason })
 }
 
-fn devices_event(list: &[DeviceInfo]) -> Value {
-    json!({ "event": "devices", "devices": list.iter().map(DeviceInfo::to_json).collect::<Vec<_>>() })
+/// `unsaved`: why the list is not in the file, when it is not. A supervisor
+/// should show that: until it is saved, a restart undoes what was done.
+fn devices_event(list: &[DeviceInfo], unsaved: Option<&str>) -> Value {
+    let mut event = json!({
+        "event": "devices",
+        "devices": list.iter().map(DeviceInfo::to_json).collect::<Vec<_>>(),
+        "saved": unsaved.is_none(),
+    });
+    if let Some(why) = unsaved {
+        event["error"] = json!(why);
+    }
+    event
 }
+
+/// How often the device file is looked at while a device is connected or a
+/// write is waiting to be tried again.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 /// An event as the line a supervisor reads. A Playdown from before this
 /// feature takes every line with `"urls"` in it for the list of addresses,
@@ -90,6 +104,13 @@ fn devices_event(list: &[DeviceInfo]) -> Value {
 /// which reads back as the same text.
 fn event_line(event: &Value) -> String {
     event.to_string().replace("\"urls\"", "\"\\u0075rls\"")
+}
+
+fn unsaved_warning(why: &str) -> String {
+    format!(
+        "  The device list is not saved: {why}.\n  \
+         Until it is, a restart brings back the list as the file has it: a device removed now would be let in again."
+    )
 }
 
 /// How trying a code went.
@@ -223,14 +244,18 @@ impl Control {
 
     fn announce_devices(&self) {
         let list = self.devices.snapshot();
+        let unsaved = self.devices.unsaved();
         if self.json {
-            return self.event(devices_event(&list));
+            return self.event(devices_event(&list, unsaved.as_deref()));
         }
         if list.is_empty() {
-            return self.say("  No device is paired.");
+            self.say("  No device is paired.");
         }
         for (n, d) in list.iter().enumerate() {
             self.say(&format!("  {}. {}  ({})", n + 1, d.name, if d.online { "online" } else { "offline" }));
+        }
+        if let Some(why) = unsaved {
+            self.say(&unsaved_warning(&why));
         }
     }
 
@@ -265,7 +290,7 @@ impl Control {
                     (Some(open), Some(base)) => self.event(pairing_open_event(&open, &base)),
                     _ => self.event(pairing_closed_event("closed")),
                 }
-                self.event(devices_event(&self.devices.snapshot()));
+                self.event(devices_event(&self.devices.snapshot(), self.devices.unsaved().as_deref()));
             }
             Command::Pair(true) => self.open_pairing(),
             Command::Pair(false) => self.close_pairing(),
@@ -293,17 +318,37 @@ impl Control {
         }
     }
 
-    /// Listen for commands, and tell a supervisor when the devices change.
+    /// Listen for commands, tell a supervisor when the devices change, and
+    /// tell anyone when the device list cannot be saved.
     pub fn start(self: &Arc<Self>) {
-        if self.json {
-            let me = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    me.devices.changed().await;
-                    me.announce_devices();
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut unsaved: Option<String> = None;
+            loop {
+                tokio::select! {
+                    _ = me.devices.changed() => {}
+                    // The file may have changed under us (a second companion),
+                    // or a write that failed is due for another try.
+                    _ = tokio::time::sleep(LOOK_EVERY) => {
+                        me.devices.poll();
+                        continue;
+                    }
                 }
-            });
-        }
+                if me.json {
+                    me.announce_devices();
+                    continue;
+                }
+                // At a terminal the list is shown on request; only this is news.
+                let now = me.devices.unsaved();
+                if now != unsaved {
+                    match &now {
+                        Some(why) => me.say(&unsaved_warning(why)),
+                        None => me.say("  The device list is saved again."),
+                    }
+                    unsaved = now;
+                }
+            }
+        });
         if !self.json && !self.typed {
             return; // nobody is there to ask anything
         }
@@ -411,19 +456,23 @@ mod tests {
 
         let phone = DeviceInfo { id: "9f2c41d07ab3e615".into(), name: "iPhone".into(), created: 5, seen: 9, online: true };
         assert_eq!(
-            devices_event(&[phone]),
-            json!({ "event": "devices", "devices": [
+            devices_event(&[phone], None),
+            json!({ "event": "devices", "saved": true, "devices": [
                 { "id": "9f2c41d07ab3e615", "name": "iPhone", "created": 5, "seen": 9, "online": true }
             ] })
         );
-        assert_eq!(devices_event(&[]), json!({ "event": "devices", "devices": [] }));
+        assert_eq!(devices_event(&[], None), json!({ "event": "devices", "devices": [], "saved": true }));
+        assert_eq!(
+            devices_event(&[], Some("could not write the file")),
+            json!({ "event": "devices", "devices": [], "saved": false, "error": "could not write the file" })
+        );
     }
 
     #[test]
     fn no_event_line_looks_like_the_address_list() {
         let named = |name: &str| DeviceInfo { id: "9f2c41d07ab3e615".into(), name: name.into(), created: 5, seen: 9, online: false };
         for name in ["urls", "\"urls\"", "my urls", "iPhone"] {
-            let event = devices_event(&[named(name)]);
+            let event = devices_event(&[named(name)], None);
             let line = event_line(&event);
             assert!(!line.contains("\"urls\""), "{line}");
             // It still reads back as the same event.

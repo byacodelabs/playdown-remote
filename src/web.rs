@@ -306,7 +306,11 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
     let hello = serde_json::json!({
         "ev": "hello",
         "tailscale": tailscale,
+        // What the page was made with may be out of date by now: a paired
+        // page comes back by itself after a restart, also one that changed
+        // --view-only or the version.
         "version": env!("CARGO_PKG_VERSION"),
+        "view_only": st.view_only,
         // The name this device is paired under; null on the link of this run.
         "device": device.as_ref().map(|d| d.name.as_str()),
     });
@@ -869,6 +873,7 @@ mod tests {
         assert_eq!(first["ev"], "hello");
         assert_eq!(first["device"], "iPhone");
         assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(first["view_only"], false);
         let (_, link) = s.ws(&format!("/ws?token={TOKEN}"), &[]).await;
         let first = hello(link).await;
         assert_eq!(first["device"], serde_json::Value::Null);
