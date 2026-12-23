@@ -248,12 +248,27 @@ async fn sw() -> Response {
     ([(header::CONTENT_TYPE, "application/javascript"), ASK_EVERY_TIME], body).into_response()
 }
 
-async fn page(State(st): State<AppState>) -> Response {
+/// The part of the page's head that makes it an app on the home screen.
+const APP_TAGS: (&str, &str) = ("<!--app:", "<!--/app-->\n");
+
+/// The page without that part. Only the HTTPS address can be kept as an app:
+/// pairing exists there alone, and an app made from a plain http address
+/// would open without its link.
+fn without_app_tags(page: &str) -> String {
+    let (start, end) = APP_TAGS;
+    match (page.find(start), page.find(end)) {
+        (Some(from), Some(to)) if from < to => format!("{}{}", &page[..from], &page[to + end.len()..]),
+        _ => page.to_string(),
+    }
+}
+
+async fn page(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, State(st): State<AppState>) -> Response {
     // The token itself never reaches the server via the page URL (it lives in
     // the #fragment); only the WS handshake carries it.
     let body = PAGE
         .replace("__VIEW_ONLY__", if st.view_only { "true" } else { "false" })
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+    let body = if via_https(&peer, &headers) { body } else { without_app_tags(&body) };
     ([ASK_EVERY_TIME], Html(body)).into_response()
 }
 
@@ -993,9 +1008,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plain_http_address_cannot_be_kept_as_an_app() {
+        let s = server().await;
+        let https = s.proxied(reqwest::Method::GET, "/").send().await.unwrap().text().await.unwrap();
+        let plain = fetch(&s, "/").await.text().await.unwrap();
+        // The header alone does not make it the HTTPS address: anyone on the
+        // network can send it, but then not from this computer.
+        for tag in ["rel=\"manifest\"", "apple-mobile-web-app-capable", "mobile-web-app-capable", "apple-touch-icon", "<!--app", "<!--/app"] {
+            assert!(https.contains(tag) || tag.starts_with("<!--/"), "{tag}");
+            assert!(!plain.contains(tag), "{tag} is in the plain http page");
+        }
+        // Nothing else is missing: the rest of the page is the same.
+        assert_eq!(without_app_tags(&https), plain);
+        assert!(plain.contains("<link rel=\"icon\"") && plain.contains("<link rel=\"stylesheet\""));
+        assert!(https.len() - plain.len() > 300);
+    }
+
+    #[tokio::test]
     async fn the_page_is_asked_for_every_time_and_everything_it_points_at_is_there() {
         let s = server().await;
-        let res = fetch(&s, "/").await;
+        let res = s.proxied(reqwest::Method::GET, "/").send().await.unwrap();
         assert_eq!(res.status(), 200);
         assert_eq!(res.headers()["cache-control"], "no-cache");
         assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
@@ -1008,6 +1040,9 @@ mod tests {
         ] {
             assert!(page.contains(part), "{part}");
         }
+        // The same request with "?fresh", as the page asks to replace its copy.
+        let fresh = s.proxied(reqwest::Method::GET, "/?fresh=1").send().await.unwrap();
+        assert_eq!(fresh.text().await.unwrap(), page);
         let mut local = Vec::new();
         for mark in [r#"href="/"#, r#"src="/"#] {
             for rest in page.split(mark).skip(1) {

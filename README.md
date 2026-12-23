@@ -143,13 +143,17 @@ What the app does:
 - It always opens on the session list.
 - It needs Tailscale on, also at home: the HTTPS address only exists there.
 - While the computer cannot be reached (asleep, Tailscale off, Playdown
-  closed) it says so and keeps trying, and comes back by itself.
+  closed) it says so and keeps trying, and comes back by itself. A computer
+  that falls asleep says nothing, so an app that has heard nothing for 15
+  seconds asks it; no answer twice, and the app says so.
 - After the companion was updated, the app loads the new page by itself.
 
 For that the browser keeps a copy of the page and its scripts on the phone and
 uses it when the computer does not answer within 3 seconds. The computer
 always comes first, and nothing else is kept. On the plain `http://` addresses
-none of this exists: no app, nothing kept.
+none of this exists: nothing is kept, and the page does not offer itself as an
+app. Put on the home screen from there it is a bookmark that opens the
+browser.
 
 ## On the phone
 
@@ -305,7 +309,7 @@ Printed on stdout:
 | `{"event":"https","state"}` | The HTTPS address changed. `state` is `off`, `starting`, `ready` (with `url`) or `error` (with `error` and `hint`) |
 | `{"event":"pairing","open":true,"code","expires","url","qr"}` | Pairing opened. `expires` is in Unix seconds, `url` carries the code |
 | `{"event":"pairing","open":false,"reason"}` | Pairing ended or could not open. `reason` is `closed`, `expired`, `locked` (five wrong codes) or `no_https` |
-| `{"event":"devices","devices":[{"id","name","created","seen","online"}]}` | The paired devices changed. Times are in Unix seconds |
+| `{"event":"devices","devices":[{"id","name","created","seen","online"}],"saved"}` | The paired devices changed. Times are in Unix seconds. `saved` is `false` (with `error`) while the list could not be written to its file |
 
 Read from stdin, one JSON object per line of at most 4096 bytes. Anything else
 is ignored, and a closed stdin is fine:

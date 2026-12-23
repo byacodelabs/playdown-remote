@@ -26,6 +26,9 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.origin !== self.location.origin || SHELL.indexOf(url.pathname) < 0) return;
+  // "?fresh" is the page replacing a copy that is out of date. It has to get
+  // the computer's answer and never the copy: stay out.
+  if (url.search.indexOf("fresh") >= 0) return;
   const key = url.pathname;
   let copy = null;
   const fresh = fetch(e.request).then((res) => {
