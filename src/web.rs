@@ -26,6 +26,14 @@ const XTERM_JS: &str = include_str!("../assets/xterm.js");
 const XTERM_CSS: &str = include_str!("../assets/xterm.css");
 const FIT_JS: &str = include_str!("../assets/addon-fit.js");
 const WEBGL_JS: &str = include_str!("../assets/addon-webgl.js");
+// What makes the page an app on the home screen: its description, the script
+// that keeps a copy of the page on the phone, and the icons.
+const MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
+const SW_JS: &str = include_str!("sw.js");
+const ICON_180: &[u8] = include_bytes!("../assets/icons/icon-180.png");
+const ICON_192: &[u8] = include_bytes!("../assets/icons/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../assets/icons/icon-512.png");
+const ICON_MASKABLE: &[u8] = include_bytes!("../assets/icons/icon-maskable-512.png");
 
 /// The cookie of a paired device. `__Host-` makes the browser hold it to this
 /// host over HTTPS only, whatever the attributes say.
@@ -71,6 +79,15 @@ pub async fn serve(
         .route("/assets/addon-fit.js", get(|| async { js(FIT_JS) }))
         .route("/assets/addon-webgl.js", get(|| async { js(WEBGL_JS) }))
         .route("/assets/xterm.css", get(|| async { css(XTERM_CSS) }))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(sw))
+        .route("/icons/icon-192.png", get(|| async { png(ICON_192) }))
+        .route("/icons/icon-512.png", get(|| async { png(ICON_512) }))
+        .route("/icons/icon-maskable-512.png", get(|| async { png(ICON_MASKABLE) }))
+        // iOS takes the home screen icon from here. The second name is what
+        // older versions ask for on their own.
+        .route("/apple-touch-icon.png", get(|| async { png(ICON_180) }))
+        .route("/apple-touch-icon-precomposed.png", get(|| async { png(ICON_180) }))
         .route("/auth", get(auth))
         .route("/ws", get(ws_upgrade))
         .route("/api/session", get(api_session))
@@ -212,14 +229,47 @@ fn js(body: &'static str) -> Response {
 fn css(body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, "text/css")], body).into_response()
 }
+fn png(body: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, "image/png")], body).into_response()
+}
 
-async fn page(State(st): State<AppState>) -> Html<String> {
+/// Ask the computer every time: after an update the phone must not go on
+/// with the page of the version before.
+const ASK_EVERY_TIME: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-cache");
+
+async fn manifest() -> Response {
+    ([(header::CONTENT_TYPE, "application/manifest+json"), ASK_EVERY_TIME], MANIFEST).into_response()
+}
+
+/// The service worker. Its text carries the version, so a new companion is a
+/// new script to the browser, which then drops the page it kept.
+async fn sw() -> Response {
+    let body = SW_JS.replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+    ([(header::CONTENT_TYPE, "application/javascript"), ASK_EVERY_TIME], body).into_response()
+}
+
+/// The part of the page's head that makes it an app on the home screen.
+const APP_TAGS: (&str, &str) = ("<!--app:", "<!--/app-->\n");
+
+/// The page without that part. Only the HTTPS address can be kept as an app:
+/// pairing exists there alone, and an app made from a plain http address
+/// would open without its link.
+fn without_app_tags(page: &str) -> String {
+    let (start, end) = APP_TAGS;
+    match (page.find(start), page.find(end)) {
+        (Some(from), Some(to)) if from < to => format!("{}{}", &page[..from], &page[to + end.len()..]),
+        _ => page.to_string(),
+    }
+}
+
+async fn page(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, State(st): State<AppState>) -> Response {
     // The token itself never reaches the server via the page URL (it lives in
     // the #fragment); only the WS handshake carries it.
-    Html(
-        PAGE.replace("__VIEW_ONLY__", if st.view_only { "true" } else { "false" })
-            .replace("__VERSION__", env!("CARGO_PKG_VERSION")),
-    )
+    let body = PAGE
+        .replace("__VIEW_ONLY__", if st.view_only { "true" } else { "false" })
+        .replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+    let body = if via_https(&peer, &headers) { body } else { without_app_tags(&body) };
+    ([ASK_EVERY_TIME], Html(body)).into_response()
 }
 
 /// Constant-time-ish comparison (length check + XOR fold).
@@ -878,5 +928,130 @@ mod tests {
         let first = hello(link).await;
         assert_eq!(first["device"], serde_json::Value::Null);
         assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    /// Width, height and colour type from the first chunk of a PNG.
+    fn png_shape(bytes: &[u8]) -> (u32, u32, u8) {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        assert_eq!(&bytes[12..16], b"IHDR");
+        let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        (number(16), number(20), bytes[25])
+    }
+    /// Colour type of a PNG without transparency.
+    const OPAQUE: u8 = 2;
+
+    async fn fetch(s: &Server, path: &str) -> reqwest::Response {
+        s.http.get(format!("{}{path}", s.base)).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_manifest_names_icons_that_are_there_in_the_size_it_says() {
+        let s = server().await;
+        let res = fetch(&s, "/manifest.webmanifest").await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "application/manifest+json");
+        let m: serde_json::Value = res.json().await.unwrap();
+        // The app starts from an address without a secret: the key is the cookie.
+        assert_eq!(m["start_url"], "/");
+        assert_eq!(m["scope"], "/");
+        assert_eq!(m["display"], "standalone");
+        let icons = m["icons"].as_array().unwrap();
+        let mut seen = Vec::new();
+        for icon in icons {
+            let res = fetch(&s, icon["src"].as_str().unwrap()).await;
+            assert_eq!(res.status(), 200, "{icon}");
+            assert_eq!(res.headers()["content-type"], "image/png");
+            let (w, h, colour) = png_shape(&res.bytes().await.unwrap());
+            assert_eq!(icon["sizes"], format!("{w}x{h}"), "{icon}");
+            let maskable = icon["purpose"] == "maskable";
+            // Android cuts a maskable icon to its own shape: it has to fill the square.
+            if maskable {
+                assert_eq!(colour, OPAQUE, "{icon}");
+            }
+            seen.push((w, maskable));
+        }
+        // Chrome offers the install only with a 192 and a 512 icon.
+        assert!(seen.contains(&(192, false)) && seen.contains(&(512, false)) && seen.contains(&(512, true)), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn ios_finds_its_home_screen_icon_under_both_names() {
+        let s = server().await;
+        for path in ["/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"] {
+            let res = fetch(&s, path).await;
+            assert_eq!(res.status(), 200, "{path}");
+            assert_eq!(res.headers()["content-type"], "image/png");
+            // iOS paints see-through corners black by itself; do not leave it to that.
+            assert_eq!(png_shape(&res.bytes().await.unwrap()), (180, 180, OPAQUE), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_kept_copy_is_tied_to_the_version_and_all_of_it_is_there() {
+        let s = server().await;
+        let res = fetch(&s, "/sw.js").await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "application/javascript");
+        assert_eq!(res.headers()["cache-control"], "no-cache");
+        let text = res.text().await.unwrap();
+        assert!(text.contains(&format!("\"playdown-remote-{}\"", env!("CARGO_PKG_VERSION"))), "{text}");
+        assert!(!text.contains("__VERSION__"));
+        let list = text.split("const SHELL = [").nth(1).unwrap().split(']').next().unwrap();
+        let paths: Vec<&str> = list.split(',').map(|p| p.trim().trim_matches('"')).collect();
+        assert!(paths.contains(&"/") && paths.contains(&"/assets/xterm.js"), "{paths:?}");
+        for path in &paths {
+            // One file that is not there and the browser keeps nothing at all.
+            assert_eq!(fetch(&s, path).await.status(), 200, "{path}");
+            // What is live or guarded is never kept on the phone.
+            assert!(!["/ws", "/auth", "/api", "/sw.js"].iter().any(|live| path.starts_with(live)), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_address_cannot_be_kept_as_an_app() {
+        let s = server().await;
+        let https = s.proxied(reqwest::Method::GET, "/").send().await.unwrap().text().await.unwrap();
+        let plain = fetch(&s, "/").await.text().await.unwrap();
+        // The header alone does not make it the HTTPS address: anyone on the
+        // network can send it, but then not from this computer.
+        for tag in ["rel=\"manifest\"", "apple-mobile-web-app-capable", "mobile-web-app-capable", "apple-touch-icon", "<!--app", "<!--/app"] {
+            assert!(https.contains(tag) || tag.starts_with("<!--/"), "{tag}");
+            assert!(!plain.contains(tag), "{tag} is in the plain http page");
+        }
+        // Nothing else is missing: the rest of the page is the same.
+        assert_eq!(without_app_tags(&https), plain);
+        assert!(plain.contains("<link rel=\"icon\"") && plain.contains("<link rel=\"stylesheet\""));
+        assert!(https.len() - plain.len() > 300);
+    }
+
+    #[tokio::test]
+    async fn the_page_is_asked_for_every_time_and_everything_it_points_at_is_there() {
+        let s = server().await;
+        let res = s.proxied(reqwest::Method::GET, "/").send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["cache-control"], "no-cache");
+        assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+        let page = res.text().await.unwrap();
+        for part in [
+            r#"<link rel="manifest" href="/manifest.webmanifest" />"#,
+            r#"<link rel="apple-touch-icon" href="/apple-touch-icon.png" />"#,
+            r#"<meta name="apple-mobile-web-app-capable" content="yes" />"#,
+            r#"navigator.serviceWorker.register("/sw.js")"#,
+        ] {
+            assert!(page.contains(part), "{part}");
+        }
+        // The same request with "?fresh", as the page asks to replace its copy.
+        let fresh = s.proxied(reqwest::Method::GET, "/?fresh=1").send().await.unwrap();
+        assert_eq!(fresh.text().await.unwrap(), page);
+        let mut local = Vec::new();
+        for mark in [r#"href="/"#, r#"src="/"#] {
+            for rest in page.split(mark).skip(1) {
+                local.push(format!("/{}", rest.split('"').next().unwrap()));
+            }
+        }
+        assert!(local.len() >= 7, "{local:?}");
+        for path in local {
+            assert_eq!(fetch(&s, &path).await.status(), 200, "{path}");
+        }
     }
 }
