@@ -99,11 +99,59 @@ async fn collect(mut reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
     }
 }
 
+/// The tailscale commands that are running right now, by process id.
+static RUNNING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// A command's entry in `RUNNING`, taken out again when this is dropped.
+struct Listed(Option<u32>);
+
+impl Listed {
+    fn new(pid: Option<u32>) -> Listed {
+        if let Some(pid) = pid {
+            RUNNING.lock().unwrap().push(pid);
+        }
+        Listed(pid)
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            RUNNING.lock().unwrap().retain(|p| *p != pid);
+        }
+    }
+}
+
+fn kill_all(pids: &[u32]) {
+    for pid in pids {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Stop every tailscale command that is still running. For the moment we
+/// leave through `process::exit`: the time limit in `run` goes with us, and
+/// a command that waits for something would wait on with nobody to end it.
+pub fn stop_running() {
+    let pids = std::mem::take(&mut *RUNNING.lock().unwrap());
+    kill_all(&pids);
+}
+
 /// Run the tailscale command and return what it printed. Past `limit` it is
 /// killed and reaped: no call here may leave a process behind.
 async fn run(cli: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut child = tokio::process::Command::new(cli)
         .args(args)
+        // The binary inside Tailscale.app is the app and the command in one.
+        // It only acts as the command when its environment looks like a
+        // terminal's (TERM, SHLVL). Started by an app that was opened from
+        // the Dock it has neither: it then tries to open as the app, prints
+        // "The Tailscale GUI failed to start" and exits with 0. This asks for
+        // the command outright (seen with Tailscale 1.98 on macOS).
+        .env("TAILSCALE_BE_CLI", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -111,6 +159,7 @@ async fn run(cli: &Path, args: &[&str], limit: Duration) -> Result<String, Strin
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", cli.display()))?;
+    let listed = Listed::new(child.id());
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill().await;
         return Err("Could not read what tailscale says.".into());
@@ -147,6 +196,8 @@ async fn run(cli: &Path, args: &[&str], limit: Duration) -> Result<String, Strin
             )));
         }
     };
+    // It has ended and was reaped: its process id is no longer ours to signal.
+    drop(listed);
     let (out, err) = (collect(out).await, collect(err).await);
     if status.success() {
         Ok(out)
@@ -183,7 +234,8 @@ fn no_certificates() -> State {
 fn ports_busy() -> State {
     error(
         "Tailscale Serve already uses ports 443, 8443 and 10000 on this computer.",
-        "Free one of them with tailscale serve, then turn this on again.",
+        "Free one of them with tailscale serve, then turn this on again. An address left from another --port of \
+         playdown-remote goes away with: playdown-remote --port <that port> --https-off",
     )
 }
 
@@ -245,8 +297,11 @@ fn plan_port(serve_json: &str, host: &str, backend: u16) -> Option<PortPlan> {
     // A port that already points at us wins, wherever it is: the address a
     // phone has on its home screen must not move.
     for port in PORTS {
+        // Served with HTTPS, or it is not the address we hand out: a port set
+        // up by hand with --http would give a link that cannot open.
+        let https = v["TCP"][port.to_string()]["HTTPS"].as_bool() == Some(true);
         let target = v["Web"][site(port)]["Handlers"]["/"]["Proxy"].as_str();
-        if target.is_some_and(|t| ours.iter().any(|o| o == t.trim_end_matches('/'))) {
+        if https && target.is_some_and(|t| ours.iter().any(|o| o == t.trim_end_matches('/'))) {
             return Some(if funnel(port) { PortPlan::Public(port) } else { PortPlan::Ours(port) });
         }
     }
@@ -414,6 +469,25 @@ mod tests {
     }
 
     #[test]
+    fn a_port_served_as_plain_http_is_not_our_address() {
+        // Typed by hand: tailscale serve --http=8443 <our port>.
+        let s = json!({
+            "TCP": { "8443": { "HTTP": true } },
+            "Web": { format!("{HOST}:8443"): { "Handlers": { "/": { "Proxy": "http://127.0.0.1:7423" } } } },
+        })
+        .to_string();
+        // Not ours, and not free either: we take another port and leave it be.
+        assert_eq!(plan_port(&s, HOST, 7423), Some(PortPlan::Free(443)));
+    }
+
+    #[test]
+    fn busy_ports_may_be_our_own_from_another_port() {
+        let State::Error { hint, .. } = ports_busy() else { panic!("busy ports are an error") };
+        assert!(hint.contains("--https-off"), "{hint}");
+        assert!(!hint.contains("  "), "{hint}"); // the line break in the source adds no gap
+    }
+
+    #[test]
     fn a_port_that_serves_something_else_is_left_alone() {
         let s = serving(&[(443, "http://127.0.0.1:3000")]);
         assert_eq!(plan_port(&s, HOST, 7423), Some(PortPlan::Free(8443)));
@@ -535,6 +609,37 @@ mod tests {
         let said = r.unwrap_err();
         assert!(said.contains("did not finish"), "{said}");
         assert!(said.contains("https://example.test/f"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn the_app_binary_is_told_to_act_as_the_command() {
+        // Whatever environment we were started with.
+        let said = run(Path::new("/bin/sh"), &["-c", "echo be_cli=$TAILSCALE_BE_CLI"], QUICK).await;
+        assert_eq!(said, Ok("be_cli=1\n".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_running_command_can_be_stopped_from_outside_and_is_unlisted_after() {
+        // A sleep nobody else here uses, so its process can be told apart.
+        let job = tokio::spawn(run(Path::new("/bin/sleep"), &["31.7"], Duration::from_secs(20)));
+        let mine = |pid: &u32| {
+            let ps = std::process::Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output();
+            ps.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("31.7"))
+        };
+        let mut pid = None;
+        for _ in 0..100 {
+            pid = RUNNING.lock().unwrap().clone().iter().find(|p| mine(p)).copied();
+            if pid.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = pid.expect("the running command is listed");
+        // What stop_running does, for this one only: other tests run commands too.
+        kill_all(&[pid]);
+        let ended = tokio::time::timeout(Duration::from_secs(5), job).await.expect("it ended at once");
+        assert!(ended.unwrap().is_err());
+        assert!(!RUNNING.lock().unwrap().contains(&pid));
     }
 
     #[tokio::test]

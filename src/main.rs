@@ -215,6 +215,8 @@ async fn main() {
                     // orphaned server behind. Write defensively, then leave.
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr(), "[supervise] parent {pid} gone - exiting");
+                    // A tailscale command still waiting would be left with nobody to end it.
+                    https::stop_running();
                     std::process::exit(0);
                 }
             }

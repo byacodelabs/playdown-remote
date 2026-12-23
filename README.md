@@ -85,6 +85,9 @@ Good to know:
 - Port 443 is used when it is free, otherwise 8443 or 10000. A Serve setup that
   points somewhere else is never changed, and an address that Tailscale Funnel
   opens to the internet is refused.
+- The address belongs to the companion's `--port`. Before changing that port,
+  remove the old address (`playdown-remote --port <old port> --https-off`), or
+  it stays behind and keeps one of the three ports.
 - The page is still guarded by the per-run token: open the printed
   `https://...#t=` link or scan its QR.
 - If Tailscale starts after the companion, the address is set up by itself
