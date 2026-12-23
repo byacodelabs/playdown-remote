@@ -4,6 +4,15 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>Playdown Remote</title>
+<!-- An app on the home screen: full screen, own icon, own name. -->
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="theme-color" content="#0d1117" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Playdown" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<link rel="icon" type="image/png" href="/icons/icon-192.png" />
 <link rel="stylesheet" href="/assets/xterm.css" />
 <style>
   /* Spacing uses margins, not flex `gap`: Safari 12 (iOS 12) has no flex gap. */
@@ -83,6 +92,16 @@
   .empty { color: #6e7681; font-size: 14px; padding: 40px 20px; text-align: center; }
   .ver { color: #484f58; font-size: 11px; text-align: center; padding: 14px 0 4px; }
   .ver button { background: none; border: 0; padding: 0; color: #6e7681; font: inherit; text-decoration: underline; cursor: pointer; }
+  /* Said once to a paired device that is still in the browser. */
+  .hint {
+    display: flex; align-items: center; margin-bottom: 14px; padding: 10px 6px 10px 12px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+    color: #8d96a0; font-size: 13px; line-height: 1.4;
+  }
+  .hint span { flex: 1; }
+  .hint button { flex-shrink: 0; margin-left: 8px; border: 0; font: inherit; cursor: pointer; }
+  .hint .go { padding: 7px 11px; border-radius: 8px; background: #238636; color: #fff; font-weight: 600; }
+  .hint .no { padding: 6px 8px; background: none; color: #6e7681; font-size: 15px; }
   /* Pairing: the screen a device sees before the computer knows it. */
   .pair { max-width: 340px; margin: 0 auto; padding: 36px 20px; text-align: center; }
   .pair h2 { color: #e6edf3; font-size: 18px; margin-bottom: 10px; }
@@ -678,6 +697,8 @@
   let pairNote = ""; // said above the code field: why this device is asked to pair
   // The QR in Playdown's Settings carries the code, so scanning it is enough.
   let linkCode = (location.hash.match(/pair=([0-9]{6})/) || [])[1] || "";
+  // Opened from the home screen, without the browser around it.
+  const STANDALONE = navigator.standalone === true || !!(window.matchMedia && matchMedia("(display-mode: standalone)").matches);
 
   const $ = (id) => document.getElementById(id);
   const online = () => ws && ws.readyState === 1;
@@ -2897,6 +2918,8 @@
     const root = $("viewList");
     root.innerHTML = "";
     if (gate === "pair") return drawPair(root);
+    const hint = installHint();
+    if (hint) root.appendChild(hint);
     if (!VIEW_ONLY && online()) {
       const acts = document.createElement("div");
       acts.className = "actions";
@@ -3049,6 +3072,72 @@
     if (term) term.blur(); // let the iOS keyboard close
   }
 
+  // --- an app on the home screen ---------------------------------------------
+  // A paired device that is still in the browser is told once how to keep the
+  // page as an app: a closed tab is then no longer a lost address.
+  const HINT = "playdown-remote.hint";
+  const IOS = /iPhone|iPod|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  let hintOff = false;
+  try { hintOff = localStorage.getItem(HINT) === "off"; } catch (e) { /* private mode */ }
+  let installOffer = null; // Chrome's offer to install, kept for the button
+
+  function closeHint() {
+    hintOff = true; installOffer = null;
+    try { localStorage.setItem(HINT, "off"); } catch (e) { /* private mode: it comes back next time */ }
+    if (view === "list") renderList();
+  }
+
+  function installHint() {
+    if (hintOff || STANDALONE || way !== "device" || !(installOffer || IOS)) return null;
+    const kids = [];
+    if (installOffer) {
+      kids.push(el("span", { textContent: "Use it as an app: it opens from the home screen, no address to remember." }));
+      kids.push(el("button", {
+        className: "go", textContent: "Install app",
+        onclick: () => {
+          const offer = installOffer;
+          closeHint(); // asked once, whatever the answer
+          try { offer.prompt(); } catch (e) { /* the browser withdrew the offer */ }
+        },
+      }));
+    } else {
+      // iOS has no install button for a page to press. Its home screen app does
+      // not always share what Safari stored, so it may ask for a code itself.
+      kids.push(el("span", { textContent: "Use it as an app: tap Share, then Add to Home Screen. If the app asks for a code, pair it once more: it keeps its own pairing." }));
+    }
+    const no = el("button", { className: "no", textContent: "✕", onclick: closeHint });
+    no.setAttribute("aria-label", "Hide this tip");
+    kids.push(no);
+    return el("div", { className: "hint" }, kids);
+  }
+
+  addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault(); // no banner of the browser's own: the hint has the button
+    installOffer = e;
+    if (view === "list") renderList();
+  });
+  addEventListener("appinstalled", closeHint);
+
+  // The computer runs another version than this page: the phone kept the page
+  // of the version before, or the page stayed open across an update. Load the
+  // new one, once: if it is still the old page after that, the new one will
+  // come by itself on a later visit.
+  const RELOADED = "playdown-remote.reloaded";
+  function stalePage(version) {
+    if (!version) return false; // a companion from before 0.7 does not say
+    let tried = "";
+    try { tried = sessionStorage.getItem(RELOADED) || ""; } catch (e) { /* private mode */ }
+    if (version === VERSION) {
+      if (tried) { try { sessionStorage.removeItem(RELOADED); } catch (e) { /* private mode */ } }
+      return false;
+    }
+    if (tried === version) return false;
+    // Cannot remember that it tried: better an old page than loading forever.
+    try { sessionStorage.setItem(RELOADED, version); } catch (e) { return false; }
+    location.reload();
+    return true;
+  }
+
   // --- paired devices --------------------------------------------------------
   // On the HTTPS address a device can be paired once and then comes in without
   // a link: the computer gives it a cookie that scripts cannot read.
@@ -3066,8 +3155,7 @@
       const model = ((ua.match(/Android [^;)]*; ?([^;)]+?)(?: Build\/|\))/) || [])[1] || "").trim();
       n = model && model !== "K" ? model : "Android"; // Chrome hides the model as "K"
     }
-    const app = navigator.standalone === true || (window.matchMedia && matchMedia("(display-mode: standalone)").matches);
-    return n + (app ? " app" : "");
+    return n + (STANDALONE ? " app" : "");
   }
 
   function dropLinkCode() {
@@ -3221,6 +3309,7 @@
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
       if (ev.ev === "hello") {
+        if (stalePage(ev.version)) return;
         tsHost = ev.tailscale || "";
         // Renamed on the computer since this page last asked.
         if (device && ev.device && ev.device !== device.name) {
@@ -3287,6 +3376,10 @@
   renderHeader();
   if (way === "token") connect();
   else if (SECURE) enter();
+  // Keeps a copy of this page on the phone, so the app can open and say what
+  // is wrong while the computer cannot be reached. The plain http addresses
+  // stay as they are.
+  if (SECURE && "serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(function () { /* it works without */ });
 </script>
 </body>
 </html>

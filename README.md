@@ -19,6 +19,9 @@ any plain TUI, unmodified.
   your network RTT, nothing more.
 - 🔒 **Token-gated** — a fresh token per run, shown as a QR code in the
   terminal. Scan → connected. No accounts, no cloud, no telemetry.
+- **An app on the home screen** - over Tailscale HTTPS a phone is paired once
+  and the page can be kept as an app: no link to scan again, also after
+  restarts.
 - 🪶 **One small binary** — xterm.js is embedded; the page makes zero
   external requests.
 - 🤖 **Telegram bot (optional)** — your own bot pings you when an agent
@@ -114,6 +117,34 @@ that has not come back for 400 days is forgotten.
 
 Pairing only exists on the HTTPS address. On the plain `http://` addresses the
 page takes the link of the current run, as before.
+
+### Use it as an app
+
+On the HTTPS address the page can be put on the home screen. It then opens
+like an app: full screen, its own icon, no address to remember and no tab to
+close by accident. A paired device that is still in the browser is told so
+once, at the top of the session list.
+
+- **iPhone and iPad** (Safari): tap **Share**, then **Add to Home Screen**.
+  Open the app from the home screen. If it asks for a code, pair it once more:
+  on iOS the app does not always share what Safari stored. Type the code in the
+  app, because the QR opens Safari and not the app.
+- **Android** (Chrome): press **Install app** in the tip the page shows after
+  pairing, or pick **Install app** / **Add to Home screen** in the browser's
+  menu. Other browsers usually have such an entry in their menu too.
+
+What the app does:
+
+- It always opens on the session list.
+- It needs Tailscale on, also at home: the HTTPS address only exists there.
+- While the computer cannot be reached (asleep, Tailscale off, Playdown
+  closed) it says so and keeps trying, and comes back by itself.
+- After the companion was updated, the app loads the new page by itself.
+
+For that the browser keeps a copy of the page and its scripts on the phone and
+uses it when the computer does not answer within 3 seconds. The computer
+always comes first, and nothing else is kept. On the plain `http://` addresses
+none of this exists: no app, nothing kept.
 
 ## On the phone
 
@@ -247,7 +278,39 @@ This is pattern matching, not a guarantee:
 - **Pairing** needs the 6-digit code, which exists only while you opened
   pairing on the computer: 10 minutes, five tries, and only reachable from
   inside your tailnet.
+- **The app's copy on the phone** holds the page and its scripts, the same for
+  everyone: no key, no session list, no terminal output. It exists on the
+  HTTPS address only.
 - `--view-only` for read-only monitoring.
+
+## Supervisor protocol
+
+Playdown starts the companion with `--json --parent-pid <pid>` and talks to it
+in JSON lines. Your own tool can do the same.
+
+- `--json`: one JSON object per line on stdout. Logs go to stderr.
+- `--parent-pid <PID>`: exit when that process is gone.
+
+Printed on stdout:
+
+| Line | When |
+|---|---|
+| `{"event":"ready","version","port","view_only","urls","features","https"}` | Once, at start. `urls` as below, `features` is `["https","pairing"]`, `https` is the `https` line without `event` |
+| `{"event":"urls","urls":[{"url","kind","qr"}]}` | The addresses changed. `kind` is `lan` or `tailscale`, `qr` is the QR as text |
+| `{"event":"https","state"}` | The HTTPS address changed. `state` is `off`, `starting`, `ready` (with `url`) or `error` (with `error` and `hint`) |
+| `{"event":"pairing","open":true,"code","expires","url","qr"}` | Pairing opened. `expires` is in Unix seconds, `url` carries the code |
+| `{"event":"pairing","open":false,"reason"}` | Pairing ended or could not open. `reason` is `closed`, `expired`, `locked` (five wrong codes) or `no_https` |
+| `{"event":"devices","devices":[{"id","name","created","seen","online"}]}` | The paired devices changed. Times are in Unix seconds |
+
+Read from stdin, one JSON object per line of at most 4096 bytes. Anything else
+is ignored, and a closed stdin is fine:
+
+| Line | Does |
+|---|---|
+| `{"cmd":"state"}` | Prints the `https`, `pairing` and `devices` lines again |
+| `{"cmd":"pair","open":true}` | Opens pairing (`false` closes it) |
+| `{"cmd":"revoke","id":"<device id>"}` | Removes a device and cuts its connections |
+| `{"cmd":"rename","id":"<device id>","name":"<name>"}` | Renames a device |
 
 ## How it works
 
