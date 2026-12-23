@@ -6,6 +6,7 @@
 //! per-run token (QR printed on startup).
 
 mod bridge;
+mod https;
 mod redact;
 mod telegram;
 mod web;
@@ -25,8 +26,12 @@ fn help() -> ! {
          without it the bot only replies with pairing instructions\n  \
          --no-redact             Send terminal snippets to Telegram as they are\n                          \
          (by default API keys, tokens and passwords are masked)\n  \
+         --https                 Also answer on https://<machine>.<tailnet>.ts.net, set up\n                          \
+         through Tailscale Serve (it stays set up after exit)\n  \
+         --https-off             Remove that HTTPS address from Tailscale, then exit\n  \
          --json                  Print a machine-readable ready line (for supervisors),\n                          \
-         then a \"urls\" line whenever the addresses change\n  \
+         then a \"urls\" line whenever the addresses change and an\n                          \
+         \"https\" line whenever the HTTPS address does\n  \
          --parent-pid <PID>      Exit when that process dies (supervised mode)\n  \
          --help                  Show this help\n\n\
          Enable the bridge first: Playdown → Settings → Terminal & agents → Remote bridge."
@@ -92,6 +97,58 @@ fn print_urls(urls: &[(String, String)]) {
     }
 }
 
+/// Say where the HTTPS address stands: a line for the supervisor, or the link
+/// and its QR in a terminal.
+fn announce_https(state: &https::State, token: &str, json_mode: bool) {
+    // Not println!: it panics if the supervisor's pipe is gone.
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    if json_mode {
+        let _ = writeln!(out, "{}", state.to_event());
+        return;
+    }
+    match state {
+        https::State::Ready { url } => {
+            let link = format!("{url}#t={token}");
+            let _ = writeln!(out, "\n  {link}  (tailscale https)");
+            if let Some(art) = qr_art(&link) {
+                let _ = writeln!(out, "\n  ▼ TAILSCALE HTTPS (works anywhere)\n{art}");
+            }
+            let _ = writeln!(
+                out,
+                "  The very first time this address is opened it can take up to a minute:\n  \
+                 Tailscale gets its certificate then."
+            );
+        }
+        https::State::Error { error, hint } => {
+            let _ = writeln!(out, "\n  HTTPS address: {error}\n  {hint}");
+        }
+        https::State::Off | https::State::Starting => {}
+    }
+}
+
+/// Set the HTTPS address up and say how it went. A failure is tried again
+/// when `tailscale_up` fires: Tailscale can start after we do.
+async fn keep_https(port: u16, token: String, json_mode: bool, tailscale_up: std::sync::Arc<tokio::sync::Notify>) {
+    loop {
+        let mut state = https::ensure(port).await;
+        // Tailscale has its address a moment before it says that it runs.
+        for _ in 0..5 {
+            if !state.tailscale_down() || tailscale_ips().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            state = https::ensure(port).await;
+        }
+        announce_https(&state, &token, json_mode);
+        if !matches!(state, https::State::Error { .. }) {
+            return;
+        }
+        tailscale_up.notified().await;
+        announce_https(&https::State::Starting, &token, json_mode);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let mut port: u16 = 7423;
@@ -99,6 +156,8 @@ async fn main() {
     let mut view_only = false;
     let mut redact = true;
     let mut json_mode = false;
+    let mut https_on = false;
+    let mut https_off = false;
     let mut parent_pid: Option<u32> = None;
     let mut tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
     let mut tg_chat = std::env::var("TELEGRAM_CHAT_ID").ok();
@@ -111,11 +170,29 @@ async fn main() {
             "--view-only" => view_only = true,
             "--no-redact" => redact = false,
             "--json" => json_mode = true,
+            "--https" => https_on = true,
+            "--https-off" => https_off = true,
             "--parent-pid" => parent_pid = args.next().and_then(|v| v.parse().ok()),
             "--telegram" => tg_token = args.next(),
             "--telegram-chat" => tg_chat = args.next(),
             "--help" | "-h" => help(),
             _ => {}
+        }
+    }
+
+    // One job, then exit: take our HTTPS address out of Tailscale again. It
+    // needs no bridge, so it also works while Playdown is closed.
+    if https_off {
+        use std::io::Write;
+        match https::off(port).await {
+            Ok(done) => {
+                let _ = writeln!(std::io::stdout(), "{done}");
+                std::process::exit(0);
+            }
+            Err(why) => {
+                let _ = writeln!(std::io::stderr(), "{why}");
+                std::process::exit(1);
+            }
         }
     }
 
@@ -138,6 +215,8 @@ async fn main() {
                     // orphaned server behind. Write defensively, then leave.
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr(), "[supervise] parent {pid} gone - exiting");
+                    // A tailscale command still waiting would be left with nobody to end it.
+                    https::stop_running();
                     std::process::exit(0);
                 }
             }
@@ -184,6 +263,9 @@ async fn main() {
             "port": port,
             "view_only": view_only,
             "urls": urls_json(&urls),
+            // What this version can do, so a supervisor knows what to offer.
+            "features": ["https"],
+            "https": if https_on { https::State::Starting } else { https::State::Off }.to_json(),
         });
         println!("{info}");
     } else {
@@ -199,15 +281,22 @@ async fn main() {
     // Tailscale (or Wi-Fi) can come up after we start. Re-read the addresses
     // and announce changes, so the QR a supervisor shows (or this terminal)
     // never lacks the address the phone needs.
+    let tailscale_up = std::sync::Arc::new(tokio::sync::Notify::new());
     {
         let token = token.clone();
+        let tailscale_up = tailscale_up.clone();
         let mut known = urls;
         tokio::spawn(async move {
+            let on_tailscale = |urls: &[(String, String)]| urls.iter().any(|(_, kind)| kind == "tailscale");
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 let now = addresses(port, &token);
                 if now == known {
                     continue;
+                }
+                // Tailscale came up after us: the HTTPS address can be set up now.
+                if !on_tailscale(&known) && on_tailscale(&now) {
+                    tailscale_up.notify_one();
                 }
                 if json_mode {
                     let ev = serde_json::json!({ "event": "urls", "urls": urls_json(&now) });
@@ -221,6 +310,10 @@ async fn main() {
                 known = now;
             }
         });
+    }
+
+    if https_on {
+        tokio::spawn(keep_https(port, token.clone(), json_mode, tailscale_up));
     }
 
     web::serve(listener, token, hub, view_only).await;

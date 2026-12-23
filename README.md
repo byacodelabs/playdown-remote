@@ -45,7 +45,55 @@ USAGE: playdown-remote [OPTIONS]
   --telegram <TOKEN>      Enable the Telegram bot (or env TELEGRAM_BOT_TOKEN)
   --telegram-chat <ID>    Allowlisted chat id (or env TELEGRAM_CHAT_ID)
   --no-redact             Send terminal snippets to Telegram as they are
+  --https                 Also answer on https://<machine>.<tailnet>.ts.net (Tailscale Serve)
+  --https-off             Remove that HTTPS address from Tailscale, then exit
 ```
+
+## HTTPS address through Tailscale (optional)
+
+```bash
+playdown-remote --https
+```
+
+With `--https` the companion also answers on `https://<machine>.<tailnet>.ts.net`:
+one address that stays the same at home, away, and across restarts. It asks
+[Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) on this
+computer to pass that address on to its own port. Nothing is opened to the
+internet: the address only works from devices in your tailnet.
+
+It needs:
+
+- Tailscale running on this computer and on the phone.
+- **MagicDNS** and **HTTPS Certificates** turned on for the tailnet (DNS page of
+  the Tailscale admin console, see
+  [Enabling HTTPS](https://tailscale.com/docs/how-to/set-up-https-certificates)).
+- On the phone: **Use Tailscale DNS settings** on (it is by default). Without
+  it the phone cannot look the name up.
+
+Good to know:
+
+- **The machine name becomes public.** A certificate writes
+  `<machine>.<tailnet>.ts.net` to the public certificate logs, for good. Only
+  the name is listed, and the address still answers inside your tailnet only.
+  Rename the machine in Tailscale first if its name should stay private.
+- The very first time the address is opened it can take up to a minute:
+  Tailscale gets the certificate then.
+- The address stays set up in Tailscale after the companion exits, so it is the
+  same next time. While the companion is not running it answers with an error.
+  Remove it with `playdown-remote --https-off` (add `--port` if you started
+  with another port).
+- Port 443 is used when it is free, otherwise 8443 or 10000. A Serve setup that
+  points somewhere else is never changed, and an address that Tailscale Funnel
+  opens to the internet is refused.
+- The address belongs to the companion's `--port`. Before changing that port,
+  remove the old address (`playdown-remote --port <old port> --https-off`), or
+  it stays behind and keeps one of the three ports.
+- The page is still guarded by the per-run token: open the printed
+  `https://...#t=` link or scan its QR.
+- If Tailscale starts after the companion, the address is set up by itself
+  once Tailscale is up.
+- On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once, so
+  the companion can change the Serve setup without root.
 
 ## On the phone
 
@@ -168,6 +216,8 @@ This is pattern matching, not a guarantee:
 - Traffic is plain HTTP on your LAN. On networks you don't own, use
   **Tailscale** (WireGuard-encrypted, peer-to-peer) — don't port-forward this
   to the open internet.
+- `--https` adds an encrypted address with a real certificate, reachable from
+  your tailnet only and guarded by the same token.
 - `--view-only` for read-only monitoring.
 
 ## How it works
