@@ -92,6 +92,11 @@
   .empty { color: #6e7681; font-size: 14px; padding: 40px 20px; text-align: center; }
   .ver { color: #484f58; font-size: 11px; text-align: center; padding: 14px 0 4px; }
   .ver button { background: none; border: 0; padding: 0; color: #6e7681; font: inherit; text-decoration: underline; cursor: pointer; }
+  /* Above a list that is still showing while the computer cannot be reached. */
+  .away {
+    margin-bottom: 14px; padding: 10px 12px; background: #161b22; border: 1px solid #30363d;
+    border-radius: 10px; color: #d29922; font-size: 13px; line-height: 1.4;
+  }
   /* Said once to a paired device that is still in the browser. */
   .hint {
     display: flex; align-items: center; margin-bottom: 14px; padding: 10px 6px 10px 12px;
@@ -2918,6 +2923,8 @@
     const root = $("viewList");
     root.innerHTML = "";
     if (gate === "pair") return drawPair(root);
+    // The list below is what the computer said last: say that it is out of reach.
+    if (gate === "unreachable" && sessions.length) root.appendChild(el("div", { className: "away", textContent: UNREACHABLE + " Trying again…" }));
     const hint = installHint();
     if (hint) root.appendChild(hint);
     if (!VIEW_ONLY && online()) {
