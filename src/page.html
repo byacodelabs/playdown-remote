@@ -1618,7 +1618,7 @@
   // Playdown sends a small flat description (see BRIDGE_PROTOCOL.md, "Chat-UI
   // sessions"); everything in it is text a model wrote, so it is only ever put
   // in the page with textContent - never innerHTML.
-  const chat = { id: null, turns: [], meta: null, pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false, steps: {}, asked: {}, starts: {}, rx: 0 };
+  const chat = { id: null, turns: [], meta: null, cmds: [], pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false, steps: {}, asked: {}, starts: {}, rx: 0 };
   let wantNewChat = false, wantUi = true, knownIds = null, newTimer;
   // Ask Playdown to open something and jump to the session that appears.
   function expectNew(req) {
@@ -2477,17 +2477,22 @@
     for (let j = 0; j < name.length && k < q.length; j++) if (name[j] === q[k]) k++;
     return k === q.length ? 100 : -1;
   }
+  let cmdSig = "";
   function drawCmds() {
     const box = $("cmdMenu");
-    const at = chat.id && chat.meta && chat.meta.cmds && chat.meta.cmds.length ? slashAt() : null;
+    const at = chat.id && chat.cmds.length ? slashAt() : null;
     const items = at
-      ? chat.meta.cmds
+      ? chat.cmds
           .map((c) => ({ c: c, s: cmdScore(at.q, c[0].toLowerCase()) }))
           .filter((x) => x.s >= 0)
           .sort((a, b) => a.s - b.s)
           .slice(0, 40)
           .map((x) => x.c)
       : [];
+    // Not drawn again while the list stays the same: that would scroll it back to the top.
+    const sig = items.map((c) => c[0]).join("\n");
+    if (sig === cmdSig) return;
+    cmdSig = sig;
     box.innerHTML = "";
     if (!items.length) { box.classList.add("hide"); return; }
     items.forEach((c) => {
@@ -2506,11 +2511,11 @@
     const ta = $("cin");
     const at = slashAt();
     if (!at) return;
-    const after = ta.value.slice(at.end);
-    // Mid-text the space after the word is already there: don't add a second one.
-    const ins = "/" + name + (/^\s/.test(after) ? "" : " ");
-    ta.value = ta.value.slice(0, at.from) + ins + after;
-    const pos = at.from + ins.length + (/^\s/.test(after) ? 1 : 0);
+    // The whole word goes, also when the cursor is inside it. A space that already
+    // follows is used, not doubled.
+    const rest = ta.value.slice(at.end).replace(/^\S*/, "");
+    ta.value = ta.value.slice(0, at.from) + "/" + name + (rest.charAt(0) === " " ? "" : " ") + rest;
+    const pos = at.from + name.length + 2;
     ta.focus();
     ta.setSelectionRange(pos, pos);
     growInput();
@@ -2701,7 +2706,7 @@
     chat.turns = chat.turns.slice(0, from).concat(ev.turns || []);
     chat.meta = ev.meta || chat.meta;
     chat.pending = ev.pending || [];
-    drawCmds();
+    if (ev.cmds) { chat.cmds = ev.cmds; drawCmds(); } // sent only when the list changed
     // Decide "following the bottom" before anything resizes the scroll area.
     chat.stick = first || nearBottom();
     drawPending(false);
@@ -2722,6 +2727,7 @@
     if (chat.id !== id) {
       chat.id = id; chat.turns = []; chat.nodes = []; chat.meta = null; chat.pending = []; chat.offset = 0;
       chat.seen = false; chat.wait = true; chat.opened = new Set(); chat.steps = {}; chat.asked = {}; chat.starts = {}; pendSig = "";
+      chat.cmds = [];
       drawRunBar();
       $("pinRow").className = "hide";
       chat.files = []; drawChips();
