@@ -182,7 +182,8 @@ for the socket contract — you can build your own companions on it.
 
 ## Install
 
-One-liner (macOS arm64/x64, Linux x64/arm64 — Jetson included):
+One-liner (macOS, Linux x64/arm64 — Jetson included). Not every release has a
+binary for Intel Macs: there you get the newest one that does.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/z-alamsyah/playdown-remote/main/install.sh | sh
@@ -199,7 +200,7 @@ playdown-remote
 <summary>Manual install / build from source</summary>
 
 Download the tarball for your platform from
-[Releases](https://github.com/z-alamsyah/playdown-remote/releases/latest), then:
+[Releases](https://github.com/z-alamsyah/playdown-remote/releases), then:
 
 ```bash
 tar xzf playdown-remote-v*-<platform>.tar.gz
