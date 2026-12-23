@@ -12,6 +12,10 @@ axum = { version = "0.8", features = ["ws"] }
 serde_json = "1"
 base64 = "0.22"
 rand = "0.8"
+# SHA-256 for the keys of paired devices. Already in the tree (rustls uses it).
+ring = "0.17"
+# One signal setting (see control.rs). Already in the tree.
+libc = "0.2"
 qrcode = "0.14"
 local-ip-address = "0.6"
 # Telegram bot (long polling). rustls so Linux builds don't need OpenSSL.

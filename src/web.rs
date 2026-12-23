@@ -1,14 +1,24 @@
 //! Web server: token-gated WebSocket bridge + embedded mobile terminal page.
 //! Everything is served from the binary — no CDN, no external requests.
+//!
+//! Two ways in. The link of this run carries a token and works on every
+//! address. A paired device carries a cookie instead, which is taken only from
+//! requests that came through the HTTPS address (Tailscale Serve on this
+//! computer).
 
 use crate::bridge::Hub;
+use crate::control::{Control, Paired};
+use crate::devices::DeviceInfo;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
+use serde_json::json;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 const PAGE: &str = include_str!("page.html");
@@ -17,11 +27,18 @@ const XTERM_CSS: &str = include_str!("../assets/xterm.css");
 const FIT_JS: &str = include_str!("../assets/addon-fit.js");
 const WEBGL_JS: &str = include_str!("../assets/addon-webgl.js");
 
+/// The cookie of a paired device. `__Host-` makes the browser hold it to this
+/// host over HTTPS only, whatever the attributes say.
+const COOKIE: &str = "__Host-playdown_device";
+/// 400 days, the longest a browser keeps a cookie. Renewed on every visit.
+const COOKIE_AGE: u64 = 34_560_000;
+
 #[derive(Clone)]
 struct AppState {
     hub: Arc<Hub>,
     token: Arc<String>,
     view_only: bool,
+    ctl: Arc<Control>,
 }
 
 /// Bind the port up front so a conflict fails fast, before any URLs print.
@@ -40,8 +57,14 @@ pub async fn bind(port: u16) -> tokio::net::TcpListener {
     }
 }
 
-pub async fn serve(listener: tokio::net::TcpListener, token: String, hub: Arc<Hub>, view_only: bool) {
-    let state = AppState { hub, token: Arc::new(token), view_only };
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    token: String,
+    hub: Arc<Hub>,
+    view_only: bool,
+    ctl: Arc<Control>,
+) {
+    let state = AppState { hub, token: Arc::new(token), view_only, ctl };
     let app = Router::new()
         .route("/", get(page))
         .route("/assets/xterm.js", get(|| async { js(XTERM_JS) }))
@@ -50,9 +73,137 @@ pub async fn serve(listener: tokio::net::TcpListener, token: String, hub: Arc<Hu
         .route("/assets/xterm.css", get(|| async { css(XTERM_CSS) }))
         .route("/auth", get(auth))
         .route("/ws", get(ws_upgrade))
+        .route("/api/session", get(api_session))
+        .route("/api/pair", post(api_pair).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/unpair", post(api_unpair).layer(DefaultBodyLimit::max(4096)))
         .with_state(state);
 
-    axum::serve(listener, app).await.expect("server error");
+    // With the address of whoever connected: the cookie of a paired device is
+    // taken from this computer's own HTTPS proxy only.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.expect("server error");
+}
+
+/// The request came in through an HTTPS proxy on this computer (Tailscale
+/// Serve). Anyone on the network can send the header, so the other end has to
+/// be this computer itself.
+fn via_https(peer: &SocketAddr, headers: &HeaderMap) -> bool {
+    peer.ip().is_loopback() && headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
+}
+
+/// The request was made by our own page. Without this check another site
+/// open in the phone's browser could talk to this address, and the browser
+/// would add the cookie.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
+    let Some(origin) = text("origin").and_then(|o| o.strip_prefix("https://")) else { return false };
+    // The name the browser asked for. A proxy may pass it on in either header;
+    // a page cannot set them, so one that matches is enough.
+    [text("host"), text("x-forwarded-host")].into_iter().flatten().any(|host| host == origin)
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|line| line.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
+/// `max_age` 0 takes the cookie away.
+fn set_cookie(value: &str, max_age: u64) -> String {
+    format!("{COOKIE}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict")
+}
+
+/// The paired device this request comes from, with its cookie value.
+fn device_of<'a>(peer: &SocketAddr, headers: &'a HeaderMap, st: &AppState) -> Option<(&'a str, DeviceInfo)> {
+    if !via_https(peer, headers) {
+        return None;
+    }
+    let value = cookie_value(headers, COOKIE)?;
+    Some((value, st.ctl.devices.verify(value)?))
+}
+
+/// An answer of the `/api/` routes: JSON that no cache may keep.
+fn api(status: StatusCode, cookie: Option<String>, body: serde_json::Value) -> Response {
+    let mut res = (status, body.to_string()).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+    h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    if let Some(cookie) = cookie.and_then(|c| header::HeaderValue::from_str(&c).ok()) {
+        h.insert(header::SET_COOKIE, cookie);
+    }
+    res
+}
+
+/// Is this a paired device? The page asks before it connects, and again when
+/// a connection is refused, to tell "removed" from "unreachable".
+async fn api_session(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, State(st): State<AppState>) -> Response {
+    if !via_https(&peer, &headers) {
+        // Off the HTTPS address there is nothing here at all.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match device_of(&peer, &headers, &st) {
+        Some((value, device)) => api(
+            StatusCode::OK,
+            Some(set_cookie(value, COOKIE_AGE)),
+            json!({
+                "device": { "id": device.id, "name": device.name },
+                "version": env!("CARGO_PKG_VERSION"),
+                "view_only": st.view_only,
+            }),
+        ),
+        None => api(StatusCode::UNAUTHORIZED, None, json!({ "error": "not_paired" })),
+    }
+}
+
+async fn api_pair(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+    body: Bytes,
+) -> Response {
+    if !via_https(&peer, &headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !same_origin(&headers) {
+        return api(StatusCode::FORBIDDEN, None, json!({ "error": "origin" }));
+    }
+    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return api(StatusCode::BAD_REQUEST, None, json!({ "error": "bad_request" }));
+    };
+    let (code, name) = (req["code"].as_str().unwrap_or(""), req["name"].as_str().unwrap_or(""));
+    match st.ctl.pair(code, name) {
+        Paired::Ok { device, cookie } => api(
+            StatusCode::OK,
+            Some(set_cookie(&cookie, COOKIE_AGE)),
+            json!({ "device": { "id": device.id, "name": device.name } }),
+        ),
+        Paired::Wrong { left } => api(StatusCode::FORBIDDEN, None, json!({ "error": "wrong_code", "left": left })),
+        Paired::Closed => api(StatusCode::CONFLICT, None, json!({ "error": "closed" })),
+        Paired::Full => api(StatusCode::CONFLICT, None, json!({ "error": "full" })),
+    }
+}
+
+/// The device forgets itself ("Forget" on the phone).
+async fn api_unpair(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, State(st): State<AppState>) -> Response {
+    if !via_https(&peer, &headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !same_origin(&headers) {
+        return api(StatusCode::FORBIDDEN, None, json!({ "error": "origin" }));
+    }
+    let Some((_, device)) = device_of(&peer, &headers, &st) else {
+        return api(StatusCode::UNAUTHORIZED, None, json!({ "error": "not_paired" }));
+    };
+    st.ctl.devices.revoke(&device.id);
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    if let Ok(gone) = header::HeaderValue::from_str(&set_cookie("", 0)) {
+        res.headers_mut().insert(header::SET_COOKIE, gone);
+    }
+    res
 }
 
 fn js(body: &'static str) -> Response {
@@ -72,7 +223,7 @@ async fn page(State(st): State<AppState>) -> Html<String> {
 }
 
 /// Constant-time-ish comparison (length check + XOR fold).
-fn token_ok(given: &str, expected: &str) -> bool {
+pub(crate) fn same_secret(given: &str, expected: &str) -> bool {
     let (a, b) = (given.as_bytes(), expected.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -85,7 +236,7 @@ fn token_ok(given: &str, expected: &str) -> bool {
 /// WebSocket looks the same either way.
 async fn auth(Query(q): Query<HashMap<String, String>>, State(st): State<AppState>) -> StatusCode {
     let given = q.get("token").map(String::as_str).unwrap_or("");
-    if token_ok(given, &st.token) {
+    if same_secret(given, &st.token) {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED
@@ -94,17 +245,41 @@ async fn auth(Query(q): Query<HashMap<String, String>>, State(st): State<AppStat
 
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     State(st): State<AppState>,
 ) -> Response {
-    let given = q.get("token").map(String::as_str).unwrap_or("");
-    if !token_ok(given, &st.token) {
-        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    // The link of this run: a token, good on every address.
+    if let Some(given) = q.get("token") {
+        if !same_secret(given, &st.token) {
+            return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+        }
+        return ws.on_upgrade(move |socket| client(socket, st, None));
     }
-    ws.on_upgrade(move |socket| client(socket, st))
+    // A paired device: its cookie, through the HTTPS address, from our page.
+    if same_origin(&headers) {
+        if let Some((_, device)) = device_of(&peer, &headers, &st) {
+            return ws.on_upgrade(move |socket| client(socket, st, Some(device)));
+        }
+    }
+    (StatusCode::UNAUTHORIZED, "bad token").into_response()
 }
 
-async fn client(socket: WebSocket, st: AppState) {
+async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
+    // A paired device shows as online for as long as it is attached, and is
+    // cut off the moment it is removed. Listening starts before the device is
+    // counted in, so a removal in between is not missed.
+    let mut removals = st.ctl.devices.removals();
+    let _online = match &device {
+        Some(d) => match st.ctl.devices.connect(&d.id) {
+            Some(online) => Some(online),
+            None => return, // removed since the cookie was checked
+        },
+        None => None,
+    };
+    let mut watch_removals = device.is_some();
+
     // Count this device for as long as it is attached, and tell Playdown.
     // The guard fires on every exit path below, so a phone closing its tab
     // (or losing signal) can't leave a phantom device in Settings.
@@ -128,7 +303,17 @@ async fn client(socket: WebSocket, st: AppState) {
     // came in over the LAN. Sent only after the token check, so the page
     // itself never shows this address to anyone.
     let tailscale = crate::tailscale_ips().first().map(|ip| ip.to_string());
-    let hello = serde_json::json!({ "ev": "hello", "tailscale": tailscale });
+    let hello = serde_json::json!({
+        "ev": "hello",
+        "tailscale": tailscale,
+        // What the page was made with may be out of date by now: a paired
+        // page comes back by itself after a restart, also one that changed
+        // --view-only or the version.
+        "version": env!("CARGO_PKG_VERSION"),
+        "view_only": st.view_only,
+        // The name this device is paired under; null on the link of this run.
+        "device": device.as_ref().map(|d| d.name.as_str()),
+    });
     if tx.send_text(hello.to_string()).await.is_err() {
         return;
     }
@@ -156,6 +341,19 @@ async fn client(socket: WebSocket, st: AppState) {
     let mut events = st.hub.events.subscribe();
     loop {
         tokio::select! {
+            gone = removals.recv(), if watch_removals => {
+                use tokio::sync::broadcast::error::RecvError;
+                let mine = device.as_ref().map(|d| d.id.as_str()).unwrap_or("");
+                match gone {
+                    Ok(id) if id == mine => break,
+                    Ok(_) => {}
+                    // Some removals went by unseen: look instead.
+                    Err(RecvError::Lagged(_)) => {
+                        if !st.ctl.devices.contains(mine) { break; }
+                    }
+                    Err(RecvError::Closed) => watch_removals = false,
+                }
+            }
             ev = events.recv() => {
                 match ev {
                     Ok(line) => {
@@ -290,5 +488,395 @@ mod futures_util_split {
                 self.0.recv().await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::Devices;
+    use crate::https;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (name, value) in pairs {
+            h.append(*name, value.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn only_this_computers_https_proxy_counts_as_https() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let local6: SocketAddr = "[::1]:50000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:50000".parse().unwrap();
+        let tailnet: SocketAddr = "100.90.1.2:50000".parse().unwrap();
+        let https = headers(&[("x-forwarded-proto", "https")]);
+        assert!(via_https(&local, &https));
+        assert!(via_https(&local6, &https));
+        // Anyone on the network can send the header.
+        assert!(!via_https(&lan, &https));
+        assert!(!via_https(&tailnet, &https));
+        // This computer without the proxy, or the proxy on plain HTTP.
+        assert!(!via_https(&local, &headers(&[])));
+        assert!(!via_https(&local, &headers(&[("x-forwarded-proto", "http")])));
+    }
+
+    #[test]
+    fn only_our_own_page_is_the_same_origin() {
+        let host = ("host", "mac.tail1234.ts.net");
+        assert!(same_origin(&headers(&[host, ("origin", "https://mac.tail1234.ts.net")])));
+        assert!(same_origin(&headers(&[("host", "mac.tail1234.ts.net:8443"), ("origin", "https://mac.tail1234.ts.net:8443")])));
+        // A proxy that rewrites Host and passes the name on beside it.
+        assert!(same_origin(&headers(&[
+            ("host", "127.0.0.1:7423"),
+            ("x-forwarded-host", "mac.tail1234.ts.net"),
+            ("origin", "https://mac.tail1234.ts.net"),
+        ])));
+        for origin in [
+            "https://evil.example",
+            "http://mac.tail1234.ts.net",
+            "https://mac.tail1234.ts.net:8443",
+            "https://mac.tail1234.ts.net.evil.example",
+            "null",
+            "",
+        ] {
+            assert!(!same_origin(&headers(&[host, ("origin", origin)])), "for {origin:?}");
+        }
+        assert!(!same_origin(&headers(&[host])));
+        assert!(!same_origin(&headers(&[("origin", "https://mac.tail1234.ts.net")])));
+    }
+
+    #[test]
+    fn the_device_cookie_is_found_among_others() {
+        let value = "9f2c41d07ab3e615.c2VjcmV0";
+        let one = headers(&[("cookie", &format!("theme=dark; {COOKIE}={value}; other=1"))]);
+        assert_eq!(cookie_value(&one, COOKIE), Some(value));
+        // HTTP/2 may send each cookie in a header of its own.
+        let split = headers(&[("cookie", "theme=dark"), ("cookie", &format!("{COOKIE}={value}"))]);
+        assert_eq!(cookie_value(&split, COOKIE), Some(value));
+        assert_eq!(cookie_value(&headers(&[("cookie", "theme=dark")]), COOKIE), None);
+        assert_eq!(cookie_value(&headers(&[]), COOKIE), None);
+        // A longer name that ends the same way is another cookie.
+        assert_eq!(cookie_value(&headers(&[("cookie", &format!("x{COOKIE}={value}"))]), COOKIE), None);
+    }
+
+    #[test]
+    fn the_cookie_is_kept_from_scripts_and_from_plain_http() {
+        assert_eq!(
+            set_cookie("id.secret", COOKIE_AGE),
+            "__Host-playdown_device=id.secret; Path=/; Max-Age=34560000; Secure; HttpOnly; SameSite=Strict"
+        );
+        assert!(set_cookie("", 0).contains("Max-Age=0"));
+    }
+
+    /// A real server on a free local port, with its device list in a
+    /// temporary folder. `proxied` is what Tailscale Serve adds.
+    struct Server {
+        base: String,
+        host: String,
+        ctl: Arc<Control>,
+        dir: std::path::PathBuf,
+        http: reqwest::Client,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn server() -> Server {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("playdown-remote-test-web-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let devices = Devices::load(dir.join("remote-devices.json"));
+        let ready = https::State::Ready { url: "https://mac.tail1234.ts.net/".into() };
+        let ctl = Control::new(true, false, TOKEN.into(), devices, ready);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let hub = crate::bridge::start(dir.join("no-bridge.sock").to_string_lossy().into_owned());
+        tokio::spawn(serve(listener, TOKEN.into(), hub, false, ctl.clone()));
+        Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }
+    }
+
+    impl Server {
+        fn origin(&self) -> String {
+            format!("https://{}", self.host)
+        }
+
+        /// A request as it arrives through the HTTPS address, from our page.
+        fn proxied(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+            self.http
+                .request(method, format!("{}{path}", self.base))
+                .header("x-forwarded-proto", "https")
+                .header("origin", self.origin())
+        }
+
+        fn open_pairing(&self) -> String {
+            self.ctl.open_pairing();
+            self.ctl.pairing.status(crate::devices::now()).unwrap().code
+        }
+
+        /// Pair a device and return its cookie as the browser would send it.
+        async fn pair(&self, name: &str) -> String {
+            let code = self.open_pairing();
+            let res = self
+                .proxied(reqwest::Method::POST, "/api/pair")
+                .body(json!({ "code": code, "name": name }).to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            let set = res.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert!(set.ends_with("; Path=/; Max-Age=34560000; Secure; HttpOnly; SameSite=Strict"), "{set}");
+            set.split(';').next().unwrap().to_string()
+        }
+
+        /// Ask for a WebSocket by hand and return the status, with the open
+        /// connection when it was accepted.
+        async fn ws(&self, path: &str, extra: &[(&str, &str)]) -> (u16, tokio::net::TcpStream) {
+            let mut stream = tokio::net::TcpStream::connect(&self.host).await.unwrap();
+            let mut req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                self.host
+            );
+            for (name, value) in extra {
+                req.push_str(&format!("{name}: {value}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).await.unwrap() == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let status = String::from_utf8_lossy(&head).split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0);
+            (status, stream)
+        }
+
+        async fn ws_status(&self, path: &str, extra: &[(&str, &str)]) -> u16 {
+            self.ws(path, extra).await.0
+        }
+    }
+
+    #[tokio::test]
+    async fn off_the_https_address_the_device_routes_are_not_there() {
+        let s = server().await;
+        let cookie = s.pair("iPhone").await;
+        // Straight to the port, as from the LAN, even with a good cookie and
+        // the header a proxy would add missing.
+        for (method, path) in [
+            (reqwest::Method::GET, "/api/session"),
+            (reqwest::Method::POST, "/api/pair"),
+            (reqwest::Method::POST, "/api/unpair"),
+        ] {
+            let res = s
+                .http
+                .request(method, format!("{}{path}", s.base))
+                .header("origin", s.origin())
+                .header("cookie", &cookie)
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 404, "for {path}");
+        }
+        assert_eq!(s.ws_status("/ws", &[("Origin", &s.origin()), ("Cookie", &cookie)]).await, 401);
+        // The page itself and the link of this run work there as before.
+        assert_eq!(s.http.get(format!("{}/", s.base)).send().await.unwrap().status(), 200);
+        assert_eq!(s.http.get(format!("{}/auth?token={TOKEN}", s.base)).send().await.unwrap().status(), 204);
+        assert_eq!(s.http.get(format!("{}/auth?token=nope", s.base)).send().await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_code_pairs_a_device_and_its_cookie_brings_it_back() {
+        let s = server().await;
+        // Not paired yet.
+        let res = s.proxied(reqwest::Method::GET, "/api/session").send().await.unwrap();
+        assert_eq!(res.status(), 401);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+
+        let cookie = s.pair("  iPhone\n").await;
+        let res = s.proxied(reqwest::Method::GET, "/api/session").header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        // Every visit renews the cookie for another 400 days.
+        assert!(res.headers()["set-cookie"].to_str().unwrap().starts_with(&cookie));
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["device"]["name"], "iPhone");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["view_only"], false);
+
+        // A cookie that is almost right.
+        let forged = format!("{}x", cookie);
+        let res = s.proxied(reqwest::Method::GET, "/api/session").header("cookie", forged).send().await.unwrap();
+        assert_eq!(res.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn pairing_says_why_it_refuses() {
+        let s = server().await;
+        let post = |body: String| s.proxied(reqwest::Method::POST, "/api/pair").body(body).send();
+        let error = |res: reqwest::Response| async move { res.json::<serde_json::Value>().await.unwrap() };
+
+        // Pairing is not open.
+        let res = post(json!({ "code": "123456", "name": "x" }).to_string()).await.unwrap();
+        assert_eq!(res.status(), 409);
+        assert_eq!(error(res).await, json!({ "error": "closed" }));
+
+        let code = s.open_pairing();
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        let res = post(json!({ "code": wrong, "name": "x" }).to_string()).await.unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(error(res).await, json!({ "error": "wrong_code", "left": 4 }));
+
+        // Not JSON, and far too much of it.
+        assert_eq!(post("code=123456".into()).await.unwrap().status(), 400);
+        assert_eq!(post("x".repeat(5000)).await.unwrap().status(), 413);
+
+        // Another site's page: the browser says where the request came from.
+        let res = s
+            .http
+            .post(format!("{}/api/pair", s.base))
+            .header("x-forwarded-proto", "https")
+            .header("origin", "https://evil.example")
+            .body(json!({ "code": code, "name": "x" }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(error(res).await, json!({ "error": "origin" }));
+        assert!(s.ctl.devices.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_socket_opens_for_the_link_or_for_a_paired_device_from_our_page() {
+        let s = server().await;
+        let cookie = s.pair("iPhone").await;
+        let origin = s.origin();
+        let via = ("X-Forwarded-Proto", "https");
+
+        // The link of this run, on any address.
+        assert_eq!(s.ws_status(&format!("/ws?token={TOKEN}"), &[]).await, 101);
+        assert_eq!(s.ws_status("/ws?token=nope", &[]).await, 401);
+        // A wrong token is not rescued by a good cookie: the page decides which way it comes in.
+        assert_eq!(s.ws_status("/ws?token=nope", &[via, ("Origin", &origin), ("Cookie", &cookie)]).await, 401);
+        assert_eq!(s.ws_status("/ws", &[]).await, 401);
+
+        // A paired device.
+        assert_eq!(s.ws_status("/ws", &[via, ("Origin", &origin), ("Cookie", &cookie)]).await, 101);
+        // The same cookie sent along by another site's page.
+        assert_eq!(s.ws_status("/ws", &[via, ("Origin", "https://evil.example"), ("Cookie", &cookie)]).await, 401);
+        assert_eq!(s.ws_status("/ws", &[via, ("Cookie", &cookie)]).await, 401);
+        assert_eq!(s.ws_status("/ws", &[via, ("Origin", &origin)]).await, 401);
+    }
+
+    /// Read until the server closes the connection. `false`: it stayed open.
+    async fn closes(stream: &mut tokio::net::TcpStream) -> bool {
+        let mut buf = [0u8; 4096];
+        let wait = std::time::Duration::from_secs(3);
+        loop {
+            match tokio::time::timeout(wait, stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => return true,
+                Ok(Ok(_)) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_device_cuts_its_connection_and_only_its() {
+        let s = server().await;
+        let phone = s.pair("iPhone").await;
+        let tablet = s.pair("iPad").await;
+        let origin = s.origin();
+        let via = ("X-Forwarded-Proto", "https");
+        let (status, mut phone_socket) = s.ws("/ws", &[via, ("Origin", &origin), ("Cookie", &phone)]).await;
+        assert_eq!(status, 101);
+        let (_, mut tablet_socket) = s.ws("/ws", &[via, ("Origin", &origin), ("Cookie", &tablet)]).await;
+        let (_, mut link_socket) = s.ws(&format!("/ws?token={TOKEN}"), &[]).await;
+
+        // Both show as online while attached.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let list = s.ctl.devices.snapshot();
+        assert!(list.iter().all(|d| d.online), "{list:?}");
+
+        let phone_id = list.iter().find(|d| d.name == "iPhone").unwrap().id.clone();
+        s.ctl.run(crate::control::Command::Revoke(phone_id));
+        assert!(closes(&mut phone_socket).await);
+        assert!(!closes(&mut tablet_socket).await);
+        assert!(!closes(&mut link_socket).await);
+
+        // Its cookie is of no use any more.
+        let res = s.proxied(reqwest::Method::GET, "/api/session").header("cookie", &phone).send().await.unwrap();
+        assert_eq!(res.status(), 401);
+        assert_eq!(s.ws_status("/ws", &[via, ("Origin", &origin), ("Cookie", &phone)]).await, 401);
+        let left = s.ctl.devices.snapshot();
+        assert_eq!(left.iter().map(|d| (d.name.as_str(), d.online)).collect::<Vec<_>>(), [("iPad", true)]);
+    }
+
+    #[tokio::test]
+    async fn a_device_can_forget_itself() {
+        let s = server().await;
+        let cookie = s.pair("iPhone").await;
+        // Not from another site's page.
+        let res = s
+            .http
+            .post(format!("{}/api/unpair", s.base))
+            .header("x-forwarded-proto", "https")
+            .header("origin", "https://evil.example")
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(s.ctl.devices.snapshot().len(), 1);
+
+        let res = s.proxied(reqwest::Method::POST, "/api/unpair").header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(res.status(), 204);
+        assert!(res.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+        assert!(s.ctl.devices.snapshot().is_empty());
+        let res = s.proxied(reqwest::Method::POST, "/api/unpair").header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(res.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn the_first_message_tells_the_page_who_it_is() {
+        let s = server().await;
+        let cookie = s.pair("iPhone").await;
+        let hello = |mut stream: tokio::net::TcpStream| async move {
+            // One unmasked text frame: 0x81, a length byte (126 = two more), the text.
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 0x81);
+            let len = if head[1] == 126 {
+                let mut more = [0u8; 2];
+                stream.read_exact(&mut more).await.unwrap();
+                u16::from_be_bytes(more) as usize
+            } else {
+                head[1] as usize
+            };
+            let mut text = vec![0u8; len];
+            stream.read_exact(&mut text).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+        };
+        let (_, paired) = s.ws("/ws", &[("X-Forwarded-Proto", "https"), ("Origin", &s.origin()), ("Cookie", &cookie)]).await;
+        let first = hello(paired).await;
+        assert_eq!(first["ev"], "hello");
+        assert_eq!(first["device"], "iPhone");
+        assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(first["view_only"], false);
+        let (_, link) = s.ws(&format!("/ws?token={TOKEN}"), &[]).await;
+        let first = hello(link).await;
+        assert_eq!(first["device"], serde_json::Value::Null);
+        assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
     }
 }

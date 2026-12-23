@@ -82,6 +82,24 @@
   .row .x:active { background: #30363d; color: #f85149; }
   .empty { color: #6e7681; font-size: 14px; padding: 40px 20px; text-align: center; }
   .ver { color: #484f58; font-size: 11px; text-align: center; padding: 14px 0 4px; }
+  .ver button { background: none; border: 0; padding: 0; color: #6e7681; font: inherit; text-decoration: underline; cursor: pointer; }
+  /* Pairing: the screen a device sees before the computer knows it. */
+  .pair { max-width: 340px; margin: 0 auto; padding: 36px 20px; text-align: center; }
+  .pair h2 { color: #e6edf3; font-size: 18px; margin-bottom: 10px; }
+  .pair p { color: #8d96a0; font-size: 14px; line-height: 1.45; margin-bottom: 18px; }
+  .pair p.why { color: #d29922; }
+  .pair input {
+    width: 100%; padding: 12px 8px; border-radius: 10px; border: 1px solid #30363d;
+    background: #0d1117; color: #e6edf3; text-align: center; letter-spacing: 8px;
+    font: 600 28px/1.2 ui-monospace, Menlo, monospace; -webkit-appearance: none;
+  }
+  .pair input:focus { outline: none; border-color: #58a6ff; }
+  .pair button {
+    width: 100%; margin-top: 12px; padding: 12px; border: 0; border-radius: 10px;
+    background: #238636; color: #fff; font-size: 16px; font-weight: 600; font-family: inherit; cursor: pointer;
+  }
+  .pair button:disabled { opacity: .5; }
+  .pair .msg { min-height: 20px; margin-top: 12px; color: #ffb4ac; font-size: 13.5px; line-height: 1.4; }
 
   .dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid #6e7681; background: transparent; flex-shrink: 0; }
   .dot.blocked { background: #f85149; border-color: #f85149; }
@@ -648,6 +666,18 @@
   let ws, sessions = [], current = null, term, fit, view = "list";
   let expired = false; // this link's token is from an earlier run
   let tsHost = ""; // the computer's Tailscale address, sent after the token check
+  // How this page gets in. "token": the link of this run, as always. "device":
+  // this device is paired, and the browser sends its cookie by itself. That
+  // only works on the HTTPS address. "": not in yet.
+  const SECURE = location.protocol === "https:";
+  let way = token ? "token" : "";
+  let device = null; // { id, name } once paired
+  // Why the list has nothing to show: "pair" (type a code), "nolink" (this
+  // address needs the link), "unreachable".
+  let gate = "";
+  let pairNote = ""; // said above the code field: why this device is asked to pair
+  // The QR in Playdown's Settings carries the code, so scanning it is enough.
+  let linkCode = (location.hash.match(/pair=([0-9]{6})/) || [])[1] || "";
 
   const $ = (id) => document.getElementById(id);
   const online = () => ws && ws.readyState === 1;
@@ -2865,7 +2895,11 @@
 
   function renderList() {
     const root = $("viewList");
+    // The code form stays as it is while it is on screen: drawing it again
+    // would drop what was typed and close the keyboard.
+    if (gate === "pair" && pairEls && root.contains(pairEls.input)) return notePair();
     root.innerHTML = "";
+    if (gate === "pair") return drawPair(root);
     if (!VIEW_ONLY && online()) {
       const acts = document.createElement("div");
       acts.className = "actions";
@@ -2893,8 +2927,11 @@
       d.className = "empty";
       d.textContent = expired
         ? "This link has expired - Playdown starts a new one each run. Scan the QR again in Playdown → Settings → Remote."
+        : gate === "nolink" ? "Open this page from the QR code in Playdown → Settings → Remote."
+        : gate === "unreachable" ? UNREACHABLE + " Trying again…"
         : online() ? "No sessions in Playdown." : "Connecting…";
       root.appendChild(d);
+      if (way === "device") root.appendChild(footer()); // Forget stays in reach
       return;
     }
     for (const sect of STATUS_SECTIONS) {
@@ -2942,10 +2979,17 @@
       }
       root.appendChild(box);
     }
-    const ver = document.createElement("div");
-    ver.className = "ver";
-    ver.textContent = `playdown-remote v${VERSION}`;
-    root.appendChild(ver);
+    root.appendChild(footer());
+  }
+
+  // The version and, for a paired device, its name and the way out.
+  function footer() {
+    const ver = el("div", { className: "ver" }, [`playdown-remote v${VERSION}`]);
+    if (way === "device" && device) {
+      ver.appendChild(document.createTextNode(` · This device: ${device.name} · `));
+      ver.appendChild(el("button", { textContent: "Forget", onclick: forget }));
+    }
+    return ver;
   }
 
   function renderHeader() {
@@ -3008,9 +3052,196 @@
     if (term) term.blur(); // let the iOS keyboard close
   }
 
+  // The computer runs with another mode or version than this page was made
+  // with. A paired page comes back by itself after a restart, so nobody loads
+  // it again: it would go on showing keys the computer now ignores, or hide
+  // them although typing is allowed. Load the page again, once: when that
+  // does not help, the page as it is beats loading forever.
+  const RELOADED = "playdown-remote.reloaded";
+  function stalePage(version, viewOnly) {
+    const said = version + "|" + viewOnly;
+    let tried = "";
+    try { tried = sessionStorage.getItem(RELOADED) || ""; } catch (e) { /* private mode */ }
+    // A companion from before 0.7 says neither: nothing to compare.
+    const same = (!version || version === VERSION) && (typeof viewOnly !== "boolean" || viewOnly === VIEW_ONLY);
+    if (same) {
+      if (tried) { try { sessionStorage.removeItem(RELOADED); } catch (e) { /* private mode */ } }
+      return false;
+    }
+    if (tried === said) return false;
+    // Cannot remember that it tried: do not start.
+    try { sessionStorage.setItem(RELOADED, said); } catch (e) { return false; }
+    location.reload();
+    return true;
+  }
+
+  // --- paired devices --------------------------------------------------------
+  // On the HTTPS address a device can be paired once and then comes in without
+  // a link: the computer gives it a cookie that scripts cannot read.
+  const UNREACHABLE = "Can't reach your computer. Check that Tailscale is on (here and on the computer) and that Playdown is running.";
+  let pairEls = null, pairBusy = false, justPaired = false;
+
+  // What the computer lists this device as, until it is renamed there.
+  function deviceName() {
+    const ua = navigator.userAgent || "";
+    let n = "Browser";
+    if (/iPhone|iPod/.test(ua)) n = "iPhone";
+    // An iPad says it is a Mac, but a Mac has no touch screen.
+    else if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) n = "iPad";
+    else if (/Android/.test(ua)) {
+      const model = ((ua.match(/Android [^;)]*; ?([^;)]+?)(?: Build\/|\))/) || [])[1] || "").trim();
+      n = model && model !== "K" ? model : "Android"; // Chrome hides the model as "K"
+    }
+    const app = navigator.standalone === true || (window.matchMedia && matchMedia("(display-mode: standalone)").matches);
+    return n + (app ? " app" : "");
+  }
+
+  function dropLinkCode() {
+    linkCode = "";
+    if (!/pair=/.test(location.hash)) return;
+    // A code in the address is used once: it must not come back on reload.
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* it stays */ }
+  }
+
+  // Looking again in a moment. One at a time: a second one would end in a
+  // second connection.
+  let enterTimer = 0, enterRun = 0;
+  function enterSoon() {
+    clearTimeout(enterTimer);
+    enterTimer = setTimeout(enter, 2000);
+  }
+
+  // Ask the computer whether it knows this device, then connect or ask for a code.
+  async function enter() {
+    clearTimeout(enterTimer);
+    const run = ++enterRun;
+    let r = null, info = null;
+    try {
+      r = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" });
+      if (r.status === 200) info = await r.json();
+    } catch (e) { /* not reachable, or not our computer answering */ }
+    if (run !== enterRun) return; // a later look took over
+    if (info && info.device) {
+      device = info.device; way = "device"; gate = ""; justPaired = false;
+      dropLinkCode();
+      if (view === "list") renderList();
+      return connect();
+    }
+    if (r && r.status === 401) {
+      if (justPaired) {
+        justPaired = false;
+        return showPair("This browser did not keep the pairing. Allow cookies for this page (private browsing does not keep them), then pair again.");
+      }
+      if (device) return showPair("This device was removed on your computer. Pair it again to continue.");
+      const code = linkCode;
+      return showPair("", code);
+    }
+    if (r && r.status === 404) {
+      // An HTTPS address that is not the computer's own: only the link works here.
+      gate = "nolink";
+      if (view === "list") renderList();
+      return;
+    }
+    gate = "unreachable";
+    if (view === "list") renderList();
+    enterSoon();
+  }
+
+  // Leave whatever was open and ask for a code. `code`: one to try right away.
+  function showPair(note, code) {
+    way = ""; device = null; gate = "pair"; pairNote = note || "";
+    sessions = []; current = null;
+    // No look is due any more: what it finds would only draw this form again.
+    clearTimeout(enterTimer);
+    if (ws) { ws.onclose = null; try { ws.close(); } catch (e) { /* already closed */ } }
+    $("conn").classList.remove("up");
+    if (view === "term" || view === "chat") goBack(); else renderList();
+    renderHeader();
+    dropLinkCode();
+    if (code) submitPair(code);
+  }
+
+  function drawPair(root) {
+    const input = el("input", { type: "text", placeholder: "000000" });
+    // Attributes, not properties: older Safari knows the first only.
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("pattern", "[0-9]*");
+    input.setAttribute("autocomplete", "one-time-code");
+    input.setAttribute("maxlength", "6");
+    input.setAttribute("aria-label", "Pairing code");
+    const button = el("button", { textContent: "Pair" });
+    const msg = el("div", { className: "msg" });
+    input.oninput = () => {
+      const digits = input.value.replace(/[^0-9]/g, "").slice(0, 6);
+      if (digits !== input.value) input.value = digits;
+      if (digits.length === 6) submitPair(digits);
+    };
+    button.onclick = () => submitPair(input.value);
+    const why = el("p", { className: "why" });
+    root.appendChild(el("div", { className: "pair" }, [
+      el("h2", { textContent: "Pair this device" }),
+      why,
+      el("p", { textContent: "On your computer, open pairing: in Playdown under Settings → Remote → Pair a device, or type pair in the terminal where playdown-remote runs. Then type the 6-digit code here." }),
+      input, button, msg,
+    ]));
+    pairEls = { input: input, button: button, msg: msg, why: why };
+    button.disabled = pairBusy;
+    notePair();
+  }
+
+  // Why this device is asked to pair, above the code field.
+  function notePair() {
+    pairEls.why.textContent = pairNote;
+    pairEls.why.style.display = pairNote ? "" : "none";
+  }
+
+  async function submitPair(code) {
+    if (pairBusy || !pairEls) return;
+    code = String(code || "").replace(/[^0-9]/g, "");
+    if (code.length !== 6) { pairEls.msg.textContent = "The code has 6 digits."; return; }
+    pairBusy = true;
+    pairEls.input.value = code; pairEls.button.disabled = true; pairEls.msg.textContent = "";
+    let r = null, j = null;
+    try {
+      r = await fetch("/api/pair", {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: code, name: deviceName() }),
+      });
+      j = await r.json();
+    } catch (e) { /* not reachable, or not our computer answering */ }
+    pairBusy = false;
+    if (r && r.status === 200) {
+      pairEls = null; gate = ""; justPaired = true;
+      renderList();
+      return enter();
+    }
+    if (!pairEls) return;
+    pairEls.button.disabled = false;
+    const err = j && j.error;
+    pairEls.msg.textContent =
+      err === "wrong_code" && j.left > 0 ? `That code is not right. ${j.left} ${j.left === 1 ? "try" : "tries"} left.`
+      : err === "wrong_code" ? "Too many wrong codes. Open pairing on your computer again for a new code."
+      : err === "closed" ? "Pairing is not open. Open it on your computer first."
+      : err === "full" ? "Too many devices are paired. Remove one on your computer first."
+      : UNREACHABLE;
+    if (err === "wrong_code") { pairEls.input.value = ""; pairEls.input.focus(); }
+  }
+
+  async function forget() {
+    if (!confirm("Forget this device? It will need a new code from your computer to come back.")) return;
+    let r = null;
+    try { r = await fetch("/api/unpair", { method: "POST", credentials: "same-origin", cache: "no-store" }); } catch (e) { /* not reachable */ }
+    if (r && (r.status === 204 || r.status === 401)) return showPair("");
+    alert("Can't reach your computer, so this device is still paired there. Try again when it is back.");
+  }
+
   function connect() {
     let opened = false;
-    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${token}`);
+    // The link of this run carries its token. A paired device sends none: the
+    // browser adds its cookie.
+    const how = way === "token" ? `?token=${token}` : "";
+    ws = new WebSocket(`${SECURE ? "wss" : "ws"}://${location.host}/ws${how}`);
     ws.onopen = () => {
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
@@ -3018,12 +3249,18 @@
     };
     ws.onclose = async () => {
       $("conn").classList.remove("up");
+      // A paired device asks the computer first: it may have been removed there.
+      if (way === "device") { enterSoon(); return; }
       // Refused before it ever opened: either the server is down (keep
       // retrying) or this link is from an earlier run - the token changes on
       // every start, so retrying would spin on "Connecting…" forever.
       if (!opened) {
         const r = await fetch(`/auth?token=${token}`, { cache: "no-store" }).catch(() => null);
-        if (r && r.status === 401) return showExpired();
+        if (r && r.status === 401) {
+          // On the HTTPS address the device may be paired all the same.
+          if (SECURE) { way = ""; return enter(); }
+          return showExpired();
+        }
       }
       setTimeout(connect, 2000);
     };
@@ -3031,7 +3268,13 @@
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
       if (ev.ev === "hello") {
+        if (stalePage(ev.version, ev.view_only)) return;
         tsHost = ev.tailscale || "";
+        // Renamed on the computer since this page last asked.
+        if (device && ev.device && ev.device !== device.name) {
+          device.name = ev.device;
+          if (view === "list") renderList();
+        }
       } else if (ev.ev === "sessions") {
         sessions = ev.sessions || [];
         if (current && !sessions.some((s) => s.id === current)) {
@@ -3084,9 +3327,14 @@
   initKeybar();
   initQuick();
   initChat();
+  // The link of this run connects as always. Without one, the HTTPS address
+  // lets a paired device in or asks for a code, and any other address needs
+  // the link.
+  if (!token && !SECURE) gate = "nolink";
   renderList();
   renderHeader();
-  connect();
+  if (way === "token") connect();
+  else if (SECURE) enter();
 </script>
 </body>
 </html>
