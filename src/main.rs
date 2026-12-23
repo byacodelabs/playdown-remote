@@ -6,7 +6,10 @@
 //! per-run token (QR printed on startup).
 
 mod bridge;
+mod control;
+mod devices;
 mod https;
+mod pairing;
 mod redact;
 mod telegram;
 mod web;
@@ -29,9 +32,10 @@ fn help() -> ! {
          --https                 Also answer on https://<machine>.<tailnet>.ts.net, set up\n                          \
          through Tailscale Serve (it stays set up after exit)\n  \
          --https-off             Remove that HTTPS address from Tailscale, then exit\n  \
+         --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)\n  \
          --json                  Print a machine-readable ready line (for supervisors),\n                          \
-         then a \"urls\" line whenever the addresses change and an\n                          \
-         \"https\" line whenever the HTTPS address does\n  \
+         then one whenever the addresses, the HTTPS address, pairing\n                          \
+         or the paired devices change; commands are read from stdin\n  \
          --parent-pid <PID>      Exit when that process dies (supervised mode)\n  \
          --help                  Show this help\n\n\
          Enable the bridge first: Playdown → Settings → Terminal & agents → Remote bridge."
@@ -67,7 +71,7 @@ pub(crate) fn tailscale_ips() -> Vec<std::net::IpAddr> {
         .unwrap_or_default()
 }
 
-fn qr_art(url: &str) -> Option<String> {
+pub(crate) fn qr_art(url: &str) -> Option<String> {
     qrcode::QrCode::new(url.as_bytes()).ok().map(|code| {
         code.render::<qrcode::render::unicode::Dense1x2>()
             .quiet_zone(true)
@@ -97,39 +101,9 @@ fn print_urls(urls: &[(String, String)]) {
     }
 }
 
-/// Say where the HTTPS address stands: a line for the supervisor, or the link
-/// and its QR in a terminal.
-fn announce_https(state: &https::State, token: &str, json_mode: bool) {
-    // Not println!: it panics if the supervisor's pipe is gone.
-    use std::io::Write;
-    let mut out = std::io::stdout();
-    if json_mode {
-        let _ = writeln!(out, "{}", state.to_event());
-        return;
-    }
-    match state {
-        https::State::Ready { url } => {
-            let link = format!("{url}#t={token}");
-            let _ = writeln!(out, "\n  {link}  (tailscale https)");
-            if let Some(art) = qr_art(&link) {
-                let _ = writeln!(out, "\n  ▼ TAILSCALE HTTPS (works anywhere)\n{art}");
-            }
-            let _ = writeln!(
-                out,
-                "  The very first time this address is opened it can take up to a minute:\n  \
-                 Tailscale gets its certificate then."
-            );
-        }
-        https::State::Error { error, hint } => {
-            let _ = writeln!(out, "\n  HTTPS address: {error}\n  {hint}");
-        }
-        https::State::Off | https::State::Starting => {}
-    }
-}
-
 /// Set the HTTPS address up and say how it went. A failure is tried again
 /// when `tailscale_up` fires: Tailscale can start after we do.
-async fn keep_https(port: u16, token: String, json_mode: bool, tailscale_up: std::sync::Arc<tokio::sync::Notify>) {
+async fn keep_https(port: u16, ctl: std::sync::Arc<control::Control>, tailscale_up: std::sync::Arc<tokio::sync::Notify>) {
     loop {
         let mut state = https::ensure(port).await;
         // Tailscale has its address a moment before it says that it runs.
@@ -140,12 +114,13 @@ async fn keep_https(port: u16, token: String, json_mode: bool, tailscale_up: std
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             state = https::ensure(port).await;
         }
-        announce_https(&state, &token, json_mode);
-        if !matches!(state, https::State::Error { .. }) {
+        let failed = matches!(state, https::State::Error { .. });
+        ctl.set_https(state);
+        if !failed {
             return;
         }
         tailscale_up.notified().await;
-        announce_https(&https::State::Starting, &token, json_mode);
+        ctl.set_https(https::State::Starting);
     }
 }
 
@@ -158,6 +133,7 @@ async fn main() {
     let mut json_mode = false;
     let mut https_on = false;
     let mut https_off = false;
+    let mut devices_path: Option<String> = None;
     let mut parent_pid: Option<u32> = None;
     let mut tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
     let mut tg_chat = std::env::var("TELEGRAM_CHAT_ID").ok();
@@ -172,6 +148,7 @@ async fn main() {
             "--json" => json_mode = true,
             "--https" => https_on = true,
             "--https-off" => https_off = true,
+            "--devices" => devices_path = args.next(),
             "--parent-pid" => parent_pid = args.next().and_then(|v| v.parse().ok()),
             "--telegram" => tg_token = args.next(),
             "--telegram-chat" => tg_chat = args.next(),
@@ -253,6 +230,21 @@ async fn main() {
         );
     }
 
+    // Paired devices and the controls for them. Words can be typed to us only
+    // at a real terminal; a supervisor writes JSON lines instead.
+    let devices_path = devices_path.map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".playdown/remote-devices.json")
+    });
+    let https_at_start = if https_on { https::State::Starting } else { https::State::Off };
+    let typed = !json_mode && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let ctl = control::Control::new(
+        json_mode,
+        typed,
+        token.clone(),
+        devices::Devices::load(devices_path),
+        https_at_start.clone(),
+    );
+
     let urls = addresses(port, &token);
     if json_mode {
         // Machine-readable handshake for supervisors (Playdown's Settings UI):
@@ -264,8 +256,8 @@ async fn main() {
             "view_only": view_only,
             "urls": urls_json(&urls),
             // What this version can do, so a supervisor knows what to offer.
-            "features": ["https"],
-            "https": if https_on { https::State::Starting } else { https::State::Off }.to_json(),
+            "features": ["https", "pairing"],
+            "https": https_at_start.to_json(),
         });
         println!("{info}");
     } else {
@@ -312,9 +304,11 @@ async fn main() {
         });
     }
 
+    // After the ready line: a supervisor reads that one first.
+    ctl.start();
     if https_on {
-        tokio::spawn(keep_https(port, token.clone(), json_mode, tailscale_up));
+        tokio::spawn(keep_https(port, ctl.clone(), tailscale_up));
     }
 
-    web::serve(listener, token, hub, view_only).await;
+    web::serve(listener, token, hub, view_only, ctl).await;
 }

@@ -47,6 +47,7 @@ USAGE: playdown-remote [OPTIONS]
   --no-redact             Send terminal snippets to Telegram as they are
   --https                 Also answer on https://<machine>.<tailnet>.ts.net (Tailscale Serve)
   --https-off             Remove that HTTPS address from Tailscale, then exit
+  --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)
 ```
 
 ## HTTPS address through Tailscale (optional)
@@ -88,12 +89,31 @@ Good to know:
 - The address belongs to the companion's `--port`. Before changing that port,
   remove the old address (`playdown-remote --port <old port> --https-off`), or
   it stays behind and keeps one of the three ports.
-- The page is still guarded by the per-run token: open the printed
-  `https://...#t=` link or scan its QR.
+- The printed `https://...#t=` link works like the others, for this run. To
+  come back without a link, pair the device (next section).
 - If Tailscale starts after the companion, the address is set up by itself
   once Tailscale is up.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once, so
   the companion can change the Serve setup without root.
+
+### Pair a device
+
+A paired device opens the HTTPS address and is in: no link, no QR, also after
+the companion or Playdown restarts.
+
+1. With the companion running in a terminal (`playdown-remote --https`), type
+   `pair`. It shows a 6-digit code and a QR, good for 10 minutes.
+2. On the phone, scan that QR, or open the HTTPS address and type the code.
+3. The code works for several devices while pairing is open. Type `done` to
+   close it early. Five wrong codes close it too.
+
+`devices` lists what is paired and `revoke <number>` removes one: it is cut off
+at once and its pairing is void. On the phone, **Forget** under the session
+list does the same for that device. Up to 12 devices can be paired, and one
+that has not come back for 400 days is forgotten.
+
+Pairing only exists on the HTTPS address. On the plain `http://` addresses the
+page takes the link of the current run, as before.
 
 ## On the phone
 
@@ -217,7 +237,16 @@ This is pattern matching, not a guarantee:
   **Tailscale** (WireGuard-encrypted, peer-to-peer) — don't port-forward this
   to the open internet.
 - `--https` adds an encrypted address with a real certificate, reachable from
-  your tailnet only and guarded by the same token.
+  your tailnet only. The token link works there too.
+- **A paired device** holds a random secret in a cookie that page scripts
+  cannot read and that the browser sends over HTTPS only. The computer keeps
+  just its SHA-256, in `~/.playdown/remote-devices.json` (`0600`). The cookie is
+  accepted only from requests that came through Tailscale Serve on this
+  computer and from the companion's own page, so it is of no use on the LAN
+  port or to another site open in the phone's browser.
+- **Pairing** needs the 6-digit code, which exists only while you opened
+  pairing on the computer: 10 minutes, five tries, and only reachable from
+  inside your tailnet.
 - `--view-only` for read-only monitoring.
 
 ## How it works

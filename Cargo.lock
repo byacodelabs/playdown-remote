@@ -834,10 +834,12 @@ version = "0.6.0"
 dependencies = [
  "axum",
  "base64",
+ "libc",
  "local-ip-address",
  "qrcode",
  "rand 0.8.7",
  "reqwest",
+ "ring",
  "serde_json",
  "tokio",
  "vt100",
