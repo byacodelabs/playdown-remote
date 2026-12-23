@@ -514,6 +514,19 @@
   #plusMenu button svg { width: 20px; height: 20px; margin-right: 12px; flex-shrink: 0; }
   #plusMenu button small { display: block; color: #8d96a0; font-size: 12.5px; margin-top: 1px; }
   #plusMenu .msep { height: 1px; background: #30363d; margin: 6px 8px; }
+  #cmdMenu {
+    position: absolute; left: 10px; right: 10px; bottom: 100%; margin-bottom: -2px; z-index: 19;
+    max-height: 38vh; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    background: #21262d; border: 1px solid #30363d; border-radius: 14px; padding: 5px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .55);
+  }
+  #cmdMenu button {
+    display: block; width: 100%; padding: 8px 10px; border: none; background: none; text-align: left;
+    color: #e6edf3; font-family: inherit; border-radius: 9px;
+  }
+  #cmdMenu button:active { background: #30363d; }
+  #cmdMenu .cn { display: block; font-size: 15px; font-weight: 600; }
+  #cmdMenu .ch { display: block; color: #8d96a0; font-size: 12.5px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mrow {
     display: block; width: 100%; text-align: left; margin-bottom: 6px; padding: 10px 12px; border-radius: 10px;
     border: 1px solid #30363d; background: #21262d; color: #e6edf3; font-size: 14.5px; font-family: inherit;
@@ -581,6 +594,7 @@
           <button id="csend" class="rb send" aria-label="Send"></button>
         </div>
       </div>
+      <div id="cmdMenu" class="hide"></div>
       <div id="menuShade" class="hide"></div>
       <div id="plusMenu" class="hide">
         <button id="mCam"></button>
@@ -2444,7 +2458,66 @@
     growInput();
     chat.stick = true;
     drawBar();
+    drawCmds();
   }
+  // ---- "/" commands: the list opens when a "/" starts a word anywhere in the text ----
+  // Not inside a word or a path ("and/or", "src/lib", "https://").
+  function slashAt() {
+    const ta = $("cin");
+    const end = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
+    const m = /(^|\s)\/(\S*)$/.exec(ta.value.slice(0, end));
+    return m ? { from: end - m[2].length - 1, end: end, q: m[2].toLowerCase() } : null;
+  }
+  // Prefix first, then anywhere in the name, then the letters in order.
+  function cmdScore(q, name) {
+    if (!q) return 0;
+    const i = name.indexOf(q);
+    if (i >= 0) return i === 0 ? 0 : 1 + i;
+    let k = 0;
+    for (let j = 0; j < name.length && k < q.length; j++) if (name[j] === q[k]) k++;
+    return k === q.length ? 100 : -1;
+  }
+  function drawCmds() {
+    const box = $("cmdMenu");
+    const at = chat.id && chat.meta && chat.meta.cmds && chat.meta.cmds.length ? slashAt() : null;
+    const items = at
+      ? chat.meta.cmds
+          .map((c) => ({ c: c, s: cmdScore(at.q, c[0].toLowerCase()) }))
+          .filter((x) => x.s >= 0)
+          .sort((a, b) => a.s - b.s)
+          .slice(0, 40)
+          .map((x) => x.c)
+      : [];
+    box.innerHTML = "";
+    if (!items.length) { box.classList.add("hide"); return; }
+    items.forEach((c) => {
+      const b = ce("button");
+      b.appendChild(ce("span", "cn", "/" + c[0]));
+      if (c[1]) b.appendChild(ce("span", "ch", c[1]));
+      // Keep the keyboard up while tapping.
+      b.addEventListener("mousedown", (e) => e.preventDefault());
+      b.addEventListener("click", () => pickCmd(c[0]));
+      box.appendChild(b);
+    });
+    box.scrollTop = 0;
+    box.classList.remove("hide");
+  }
+  function pickCmd(name) {
+    const ta = $("cin");
+    const at = slashAt();
+    if (!at) return;
+    const after = ta.value.slice(at.end);
+    // Mid-text the space after the word is already there: don't add a second one.
+    const ins = "/" + name + (/^\s/.test(after) ? "" : " ");
+    ta.value = ta.value.slice(0, at.from) + ins + after;
+    const pos = at.from + ins.length + (/^\s/.test(after) ? 1 : 0);
+    ta.focus();
+    ta.setSelectionRange(pos, pos);
+    growInput();
+    drawBar();
+    drawCmds();
+  }
+
   // Grows with the text up to 5 lines, then scrolls inside the box.
   function growInput() {
     const ta = $("cin");
@@ -2628,6 +2701,7 @@
     chat.turns = chat.turns.slice(0, from).concat(ev.turns || []);
     chat.meta = ev.meta || chat.meta;
     chat.pending = ev.pending || [];
+    drawCmds();
     // Decide "following the bottom" before anything resizes the scroll area.
     chat.stick = first || nearBottom();
     drawPending(false);
@@ -2672,6 +2746,7 @@
     if (dictating) { const d = dictating; dictating = null; d.abort(); $("micBtn").className = "rb"; }
     if (chat.id && $("cin").value) drafts[chat.id] = $("cin").value;
     $("cin").value = "";
+    drawCmds();
     if (online() && chat.id) ws.send(JSON.stringify({ op: "ui_detach", id: chat.id }));
     chat.id = null;
     $("viewChat").style.display = "none";
@@ -2683,7 +2758,9 @@
     svg("mic", $("micBtn"));
     svg("up", $("csend"));
     $("csend").addEventListener("click", sendChat);
-    $("cin").addEventListener("input", () => { growInput(); drawBar(); });
+    $("cin").addEventListener("input", () => { growInput(); drawBar(); drawCmds(); });
+    $("cin").addEventListener("click", drawCmds);
+    $("cin").addEventListener("keyup", drawCmds);
     $("plusBtn").addEventListener("click", openMenu);
     $("menuShade").addEventListener("click", closeMenu);
     $("mCam").addEventListener("click", () => { closeMenu(); $("fCam").click(); });
