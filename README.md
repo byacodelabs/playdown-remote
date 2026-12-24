@@ -248,7 +248,10 @@ A session marked **UI** opens as a chat instead of a terminal:
 
 All of the text comes from a model, so the page only ever shows it as text.
 Playdown builds the chat for the phone only while a phone has it open. The
-details are in Playdown's `BRIDGE_PROTOCOL.md` ("Chat-UI sessions").
+details are in Playdown's `BRIDGE_PROTOCOL.md` ("Chat-UI sessions"); what an
+app adds to keep its own copy of a chat (chat sync v2) is under
+[For apps](#for-apps). To try an app without Playdown, see
+[`tests/README-fake-bridge.md`](tests/README-fake-bridge.md).
 
 ## Telegram bot (optional)
 
@@ -374,12 +377,14 @@ What a native app needs to pair and to connect. The port is the companion's
 **`GET /info`** needs no key and tells nothing secret:
 
 ```json
-{ "name": "my-mac", "proto": 2, "version": "0.7.0", "pairing": true }
+{ "name": "my-mac", "proto": 3, "version": "0.7.0", "pairing": true }
 ```
 
 `pairing` is `true` while pairing is open. `proto` is the protocol number of
 the WebSocket below: 1 has terminals and Claude chats as the page uses them,
-2 adds `rpc`, `workspaces`, and terminal output only for attached sessions.
+2 adds `rpc`, `workspaces`, and terminal output only for attached sessions,
+3 adds chat sync v2 (`ui_attach` with `have`, `ui_page`, `ui_ack`; see
+"Chats" below).
 
 **`POST /pair`** asks to be let in. The body is JSON of at most 4096 bytes:
 
@@ -446,6 +451,37 @@ again and read `hello`.
   `outside the folders open in Playdown` (a look-only device, see the
   security model), `not available remotely` (not on the list),
   `Playdown is not running`.
+- **Chats** (chat sync v2, proto 3). The chat ops of the bridge protocol
+  pass through, with these additions; the companion stores nothing:
+  - `{"op":"ui_attach","id","v":2,"have":[[ix,h],…]}` goes to Playdown as
+    the app sent it, rebuilt from `id` and at most 50 pairs (the highest
+    `ix` if there are more; a pair that is not a number and a hash of at
+    most 16 characters is left out), so Playdown answers with only the turns
+    the app lacks. That holds for the first attach and for every attach
+    again. Without `v:2` or `have`, or over 8 KiB, it is the old attach and
+    the whole window comes back. While a page or an older app watches the
+    same chat, every attach is sent whole: those read each `ui` event as
+    "the chat from `from` on" and would lose turns to a reply with only some.
+    After a missed update (the connection fell behind) the chat is sent
+    whole as well.
+  - `{"op":"ui_page","id","before","n","have"}` asks for older turns. It
+    only reads, so a device that may look only may ask. 8 KiB at most, and
+    rebuilt like the attach: `before` must be a whole number ≥ 0 (otherwise
+    nothing is sent), `n` is held to 1 … 100 (50 when missing), `have` to
+    100 pairs.
+  - `ui_send` may carry `cid` (the app's own id for the message: 1 to 64 of
+    `A-Z a-z 0-9 . _ : -`, a UUID fits); it passes through unchanged. A
+    message with any other `cid` is not sent at all, since a retry could not
+    be told from it. One that cannot go is answered at once, to this
+    connection only, with `{"ev":"ui_ack","id","cid","ok":false,"why"}`:
+    `readonly` (a device that may look only) or `big` (over 16 MiB). Playdown
+    answers the rest (`busy`, `starting`, `empty`, `gone`); treat any
+    `ok:false` as "not sent".
+  - Check `proto` (≥ 3) before using `ui_page`: an older companion drops it
+    without an answer.
+  - The `ui_page` and `ui_ack` events go to every connection, as `ui`
+    events do: keep the ones for the chat you show (`id`), and ignore events
+    you do not know. Older apps and the page do.
 
 ## How it works
 

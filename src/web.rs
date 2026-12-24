@@ -43,7 +43,11 @@ const COOKIE: &str = "__Host-playdown_device";
 /// 2: also `rpc` (Playdown's file and meter commands, answered by
 ///    `rpc_result`), `workspaces`, and terminal output only for the sessions
 ///    a connection attached.
-pub const PROTO: u32 = 2;
+/// 3: also chat sync v2: `ui_attach` with `v` and `have` goes to Playdown as
+///    the app sent it, `ui_page` (older turns), and the `ui_page` and
+///    `ui_ack` events. Whether the turns carry `ix` and `h` is Playdown's to
+///    say, not ours: an app checks the turns, not this number.
+pub const PROTO: u32 = 3;
 
 /// The `rpc` commands an app may send, by what they do. Playdown holds the
 /// same list (src-tauri/src/rpc.rs) and checks again: this one stops a
@@ -604,11 +608,13 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
     let mut attached: std::collections::HashSet<String> = Default::default();
 
     // Chat-UI sessions this phone watches, released on every exit path.
-    struct UiWatch(std::sync::Arc<crate::bridge::Hub>, std::collections::HashSet<String>);
+    // With each, whether it attached the old way (no `have`): the hub holds
+    // back replies with only some turns while such a phone watches.
+    struct UiWatch(std::sync::Arc<crate::bridge::Hub>, HashMap<String, bool>);
     impl Drop for UiWatch {
         fn drop(&mut self) {
-            for id in self.1.drain() {
-                self.0.ui_detach(&id);
+            for (id, plain) in self.1.drain() {
+                self.0.ui_detach(&id, plain);
             }
         }
     }
@@ -659,8 +665,8 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     // This phone fell behind and missed some updates: the
                     // chats it watches are sent whole again.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        for id in &watching.1 {
-                            st.hub.ui_reask(id);
+                        for id in watching.1.keys() {
+                            st.hub.ui_reask(id, None);
                         }
                     }
                     Err(_) => break,
@@ -720,19 +726,34 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     // computer, so view-only phones may do it.
                     "ui_attach" => {
                         if let Some(id) = ui_id(&req) {
-                            if watching.1.insert(id.to_string()) {
-                                st.hub.ui_attach(id);
-                            } else {
-                                // Reopened, or out of step: ask for the whole chat again.
-                                st.hub.ui_reask(id);
+                            // A newer app says which turns it already has.
+                            let line = ui_attach_v2(&req, id, text.len());
+                            let plain = line.is_none();
+                            match watching.1.insert(id.to_string(), plain) {
+                                None => st.hub.ui_attach(id, line),
+                                // Reopened, or out of step: ask again.
+                                Some(was) if was == plain => st.hub.ui_reask(id, line),
+                                // It changed how it attaches (it never does
+                                // in practice): counted again the new way.
+                                Some(was) => {
+                                    st.hub.ui_detach(id, was);
+                                    st.hub.ui_attach(id, line);
+                                }
                             }
                         }
                     }
                     "ui_detach" => {
                         if let Some(id) = ui_id(&req) {
-                            if watching.1.remove(id) {
-                                st.hub.ui_detach(id);
+                            if let Some(plain) = watching.1.remove(id) {
+                                st.hub.ui_detach(id, plain);
                             }
+                        }
+                    }
+                    // Older turns of a chat only read: view-only phones may.
+                    // Answered with a `ui_page` event to whoever watches it.
+                    "ui_page" if text.len() <= MAX_UI_SYNC => {
+                        if let Some(line) = ui_page_line(&req) {
+                            let _ = st.hub.to_bridge.send(line).await;
                         }
                     }
                     // Listing past Claude sessions only reads: view-only phones may.
@@ -746,6 +767,30 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     // Reading every step of a workflow agent only reads: view-only phones may.
                     "ui_steps" if ui_id(&req).is_some() && text.len() <= 4096 => {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
+                    // A message with an id (chat sync v2). A bad id: not sent
+                    // at all, since a retry could not be told from a new
+                    // message. One that cannot go (view-only, too big) is
+                    // answered here, so the app can say "not sent" at once.
+                    "ui_send" if req.get("cid").is_some_and(|c| !c.is_null()) => {
+                        let Some(cid) = req["cid"].as_str().filter(|c| cid_ok(c)) else { continue };
+                        let why = if view_only {
+                            Some("readonly")
+                        } else if text.len() > MAX_UI_REQUEST {
+                            Some("big")
+                        } else {
+                            None
+                        };
+                        match (why, ui_id(&req)) {
+                            (None, _) => {
+                                let _ = st.hub.to_bridge.send(text.to_string()).await;
+                            }
+                            (Some(why), Some(id)) => {
+                                let no = json!({ "ev": "ui_ack", "id": id, "cid": cid, "ok": false, "why": why });
+                                if tx.send_text(no.to_string()).await.is_err() { break; }
+                            }
+                            (Some(_), None) => {}
+                        }
                     }
                     // Acting on a chat-UI session is typing: blocked when view-only.
                     // (A message may carry photos and files: bounded, not unlimited.)
@@ -769,6 +814,68 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
 
 /// Largest `ui_*` request forwarded (a message with attachments, base64).
 const MAX_UI_REQUEST: usize = 16 * 1024 * 1024;
+
+/// Largest `ui_attach` with `have`, and `ui_page`. 50 pairs of a number and a
+/// short hash take about 2 KB; anything far past that is not an app's.
+const MAX_UI_SYNC: usize = 8 * 1024;
+
+/// Turns an app may list in `have`: its newest, as many as Playdown keeps.
+const HAVE_MOST: usize = 50;
+
+/// A newer app's `ui_attach` (chat sync v2, with `v: 2` or `have`), as it
+/// goes to Playdown. Rebuilt from what Playdown reads, so a phone cannot slip
+/// anything else in: the id, and up to 50 `[ix, hash]` pairs, the newest if
+/// it sent more. `None`: an older app, or a line too big to be one, which
+/// gets the whole chat the old way.
+fn ui_attach_v2(req: &serde_json::Value, id: &str, len: usize) -> Option<String> {
+    if req["v"].as_u64() != Some(2) && req.get("have").is_none() {
+        return None;
+    }
+    if len > MAX_UI_SYNC {
+        return None;
+    }
+    let mut have: Vec<(u64, &str)> = req["have"]
+        .as_array()
+        .map(|pairs| {
+            pairs.iter().filter_map(have_pair).collect()
+        })
+        .unwrap_or_default();
+    if have.len() > HAVE_MOST {
+        have.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
+        have.truncate(HAVE_MOST);
+        have.reverse();
+    }
+    Some(json!({ "op": "ui_attach", "id": id, "v": 2, "have": have }).to_string())
+}
+
+/// Most turns one `ui_page` asks for, as Playdown answers at most.
+const PAGE_MOST: u64 = 100;
+
+/// A `ui_page` as it goes to Playdown, rebuilt like `ui_attach_v2`: the id,
+/// `before` (a turn index), `n` (1 to 100, 50 when missing) and up to 100
+/// `have` pairs. `None` without a valid id or `before`: nothing to answer.
+fn ui_page_line(req: &serde_json::Value) -> Option<String> {
+    let id = ui_id(req)?;
+    let before = req["before"].as_u64()?;
+    let n = req["n"].as_u64().unwrap_or(50).clamp(1, PAGE_MOST);
+    let have: Vec<(u64, &str)> = req["have"]
+        .as_array()
+        .map(|pairs| pairs.iter().filter_map(have_pair).take(PAGE_MOST as usize).collect())
+        .unwrap_or_default();
+    Some(json!({ "op": "ui_page", "id": id, "before": before, "n": n, "have": have }).to_string())
+}
+
+/// One `[ix, hash]` pair of `have`: a turn index and a hash of at most 16
+/// characters (Playdown's are 7 at most).
+fn have_pair(p: &serde_json::Value) -> Option<(u64, &str)> {
+    Some((p.get(0)?.as_u64()?, p.get(1)?.as_str().filter(|h| h.len() <= 16)?))
+}
+
+/// A device's id for a message (`ui_send` `cid`): up to 64 letters, digits
+/// and `. _ : -` (a UUID fits). Playdown checks the same.
+fn cid_ok(c: &str) -> bool {
+    (1..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
 
 /// The session id of a `ui_*` request: present, short, and plain.
 fn ui_id(req: &serde_json::Value) -> Option<&str> {
@@ -1594,6 +1701,74 @@ mod tests {
         // It leaves: Playdown is told, so the folder it watched is let go.
         drop(full);
         assert_eq!(playdown.next("client_gone").await["cid"], full_id);
+    }
+
+    #[tokio::test]
+    async fn chat_sync_v2_attach_page_and_answers() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut app = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let mut looks = s.connected(&format!("/ws?dt={}", s.app(Access::View).await), &[]).await;
+
+        // A newer app's attach reaches Playdown with what it has, and with
+        // nothing else it put in.
+        say(&mut app, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[0, "a"], [1, "b"]], "extra": 1 })).await;
+        assert_eq!(playdown.next("ui_attach").await, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[0, "a"], [1, "b"]] }));
+        // Again, with more than Playdown keeps: its newest 50.
+        let many: Vec<_> = (0..60u64).map(|ix| json!([ix, "h"])).collect();
+        say(&mut app, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": many })).await;
+        let again = playdown.next("ui_attach").await;
+        let have = again["have"].as_array().unwrap();
+        assert_eq!((have.len(), &have[0], &have[49]), (50, &json!([10, "h"]), &json!([59, "h"])));
+
+        // Older turns only read: a device that may look only may ask. Too big
+        // a request goes nowhere.
+        let huge = "x".repeat(MAX_UI_SYNC);
+        say(&mut looks, json!({ "op": "ui_page", "id": "s1", "before": 1, "n": 50, "pad": huge })).await;
+        // No turn index, or not a whole one: nothing to answer, not sent.
+        say(&mut looks, json!({ "op": "ui_page", "id": "s1", "before": -1 })).await;
+        say(&mut looks, json!({ "op": "ui_page", "id": "s1", "before": "9" })).await;
+        // Rebuilt like the attach: `n` 1 to 100, junk pairs and fields left out.
+        say(&mut looks, json!({ "op": "ui_page", "id": "s1", "before": 10, "n": 500, "have": [[3, "a"], ["x", "b"], [4, "c".repeat(17)]], "pad": 1 })).await;
+        assert_eq!(
+            playdown.next("ui_page").await,
+            json!({ "op": "ui_page", "id": "s1", "before": 10, "n": 100, "have": [[3, "a"]] }),
+            "the big one and the ones without a turn index never arrived"
+        );
+        say(&mut looks, json!({ "op": "ui_page", "id": "s1", "before": 0 })).await;
+        assert_eq!(playdown.next("ui_page").await["n"], 50, "50 when the app does not say");
+
+        // A message keeps the id the app gave it. One with an id that is not
+        // plain is not sent at all (a retry could not be told from it).
+        say(&mut app, json!({ "op": "ui_send", "id": "s1", "text": "hi", "cid": "bad id" })).await;
+        say(&mut app, json!({ "op": "ui_send", "id": "s1", "text": "hi", "cid": "m-1" })).await;
+        assert_eq!(playdown.next("ui_send").await["cid"], "m-1");
+        // A device that may look only: told at once that it was not sent.
+        say(&mut looks, json!({ "op": "ui_send", "id": "s1", "text": "hi", "cid": "m-2" })).await;
+        assert_eq!(first_frame(&mut looks).await, json!({ "ev": "ui_ack", "id": "s1", "cid": "m-2", "ok": false, "why": "readonly" }));
+
+        // The page watches the same chat: it reads every `ui` line as the
+        // chat from `from` on, so from now on Playdown is asked for it whole.
+        let mut page = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        say(&mut page, json!({ "op": "ui_attach", "id": "s1" })).await;
+        assert_eq!(playdown.next("ui_attach").await, json!({ "op": "ui_attach", "id": "s1" }));
+        say(&mut app, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[0, "a"]] })).await;
+        assert_eq!(playdown.next("ui_attach").await, json!({ "op": "ui_attach", "id": "s1" }));
+
+        // Playdown's answers go to everyone, like `ui`: each app keeps the
+        // chats it shows, and the page skips what it does not know.
+        let page_ev = json!({ "ev": "ui_page", "id": "s1", "before": 10, "n": 230, "turns": [] });
+        let ack = json!({ "ev": "ui_ack", "id": "s1", "cid": "m-1", "ok": false, "why": "busy" });
+        playdown.say(page_ev.clone()).await;
+        playdown.say(ack.clone()).await;
+        for socket in [&mut app, &mut looks, &mut page] {
+            assert_eq!(first_frame(socket).await, page_ev);
+            assert_eq!(first_frame(socket).await, ack);
+        }
+
+        // The page leaves: the app's own line goes as it is again.
+        say(&mut page, json!({ "op": "ui_detach", "id": "s1" })).await;
+        say(&mut app, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[0, "a"]] })).await;
+        assert_eq!(playdown.next("ui_attach").await["have"], json!([[0, "a"]]));
     }
 
     #[tokio::test]

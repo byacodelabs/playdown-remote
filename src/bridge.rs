@@ -1,4 +1,5 @@
-//! Client for Playdown's bridge socket (BRIDGE_PROTOCOL.md, v1).
+//! Client for Playdown's bridge socket (BRIDGE_PROTOCOL.md, v1, with the
+//! additions of chat sync v2: `ui_attach` with `have`, `ui_page`, `ui_ack`).
 //!
 //! One connection is shared by every web client: lines FROM Playdown fan out
 //! on a broadcast channel; lines TO Playdown funnel through an mpsc queue.
@@ -85,8 +86,41 @@ fn for_one_device(line: &str) -> Option<Option<u64>> {
 pub(crate) struct UiWatches {
     /// How many phones watch each session.
     count: HashMap<String, u32>,
+    /// How many of those are older phones (no `have`, chat sync v1). They
+    /// read every `ui` line as "replace from `from` on", so a reply that holds
+    /// only what another phone lacks would cut their chat short.
+    plain: HashMap<String, u32>,
     /// Sessions a phone needs whole: just opened, or it fell behind.
     reask: HashSet<String>,
+    /// Attach lines of newer phones, waiting to go to Playdown as they are:
+    /// each says which turns that phone already has, so Playdown sends only
+    /// the rest. Several phones may wait on one session; past a few they are
+    /// asked whole instead, which answers every one of them.
+    lines: HashMap<String, Vec<String>>,
+}
+
+/// Attach lines kept for one session until the bridge task runs. More than
+/// this many phones opening one chat at once get the whole window instead.
+const LINES_WAITING: usize = 4;
+
+impl UiWatches {
+    /// Ask for `id` again: whole (`None`), or with a newer phone's own line.
+    fn ask(&mut self, id: &str, line: Option<String>) {
+        let Some(line) = line else {
+            self.reask.insert(id.to_string());
+            return;
+        };
+        let waiting = self.lines.entry(id.to_string()).or_default();
+        if waiting.contains(&line) {
+            return;
+        }
+        if waiting.len() >= LINES_WAITING {
+            self.lines.remove(id);
+            self.reask.insert(id.to_string());
+            return;
+        }
+        waiting.push(line);
+    }
 }
 
 impl Hub {
@@ -115,32 +149,39 @@ impl Hub {
             .try_send(format!("{{\"op\":\"status\",\"viewers\":{n}}}"));
     }
 
-    /// A phone opened chat-UI session `id`. Always re-asked, so a second phone
-    /// gets the whole conversation, not just what changes next.
-    pub fn ui_attach(&self, id: &str) {
+    /// A phone opened chat-UI session `id`. Always asked again, so a second
+    /// phone gets the conversation, not just what changes next. `line`: the
+    /// phone's own `ui_attach` with what it already has (chat sync v2), sent
+    /// to Playdown as it is; `None`: an older phone, which needs it whole.
+    pub fn ui_attach(&self, id: &str, line: Option<String>) {
         {
             let mut w = self.ui.lock().unwrap();
             *w.count.entry(id.to_string()).or_insert(0) += 1;
-            w.reask.insert(id.to_string());
+            if line.is_none() {
+                *w.plain.entry(id.to_string()).or_insert(0) += 1;
+            }
+            w.ask(id, line);
         }
         self.ui_changed.notify_one();
     }
 
-    /// A phone that already watches `id` needs the whole chat again (it
-    /// reopened it, or it fell behind on updates).
-    pub fn ui_reask(&self, id: &str) {
+    /// A phone that already watches `id` needs it again: it reopened it
+    /// (`line` as for `ui_attach`), or it fell behind on updates (`None`:
+    /// whole, since it cannot tell what it missed).
+    pub fn ui_reask(&self, id: &str, line: Option<String>) {
         {
             let mut w = self.ui.lock().unwrap();
             if !w.count.contains_key(id) {
                 return;
             }
-            w.reask.insert(id.to_string());
+            w.ask(id, line);
         }
         self.ui_changed.notify_one();
     }
 
-    /// A phone left (or closed the page on) `id`.
-    pub fn ui_detach(&self, id: &str) {
+    /// A phone left (or closed the page on) `id`. `plain`: it was an older
+    /// phone, as it said when it attached.
+    pub fn ui_detach(&self, id: &str, plain: bool) {
         {
             let mut w = self.ui.lock().unwrap();
             match w.count.get_mut(id) {
@@ -148,8 +189,20 @@ impl Hub {
                 Some(_) => {
                     w.count.remove(id);
                     w.reask.remove(id);
+                    w.lines.remove(id);
+                    // Nobody left: no older phone either, whatever was counted.
+                    w.plain.remove(id);
                 }
                 None => return,
+            }
+            if plain {
+                match w.plain.get_mut(id) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    Some(_) => {
+                        w.plain.remove(id);
+                    }
+                    None => {}
+                }
             }
         }
         self.ui_changed.notify_one();
@@ -172,12 +225,23 @@ impl Hub {
         });
         for id in w.count.keys() {
             let new = told.insert(id.clone());
-            if new || w.reask.contains(id) {
+            let lines = w.lines.get(id).map(Vec::as_slice).unwrap_or_default();
+            // Whole: someone needs all of it, or an older phone watches too
+            // and would take a reply with only some turns for the whole chat.
+            // The whole window answers a newer phone just as well.
+            let whole = w.reask.contains(id) || (new && lines.is_empty()) || (!lines.is_empty() && w.plain.contains_key(id));
+            if whole {
                 out.push_str(&ui_op("ui_attach", id));
                 out.push('\n');
+            } else {
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
             }
         }
         w.reask.clear();
+        w.lines.clear();
         out
     }
 }
@@ -354,16 +418,16 @@ mod tests {
     fn playdown_stops_building_updates_only_when_the_last_phone_leaves() {
         let h = hub();
         let mut told = HashSet::new();
-        h.ui_attach("s1"); // phone A
+        h.ui_attach("s1", None); // phone A
         assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
-        h.ui_attach("s1"); // phone B: asked again, so B gets the whole chat
+        h.ui_attach("s1", None); // phone B: asked again, so B gets the whole chat
         assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
         assert_eq!(h.ui_sync(&mut told), "", "nothing changed: nothing to say");
-        h.ui_detach("s1"); // A leaves, B still watching
+        h.ui_detach("s1", true); // A leaves, B still watching
         assert_eq!(h.ui_sync(&mut told), "");
-        h.ui_detach("s1");
+        h.ui_detach("s1", true);
         assert_eq!(h.ui_sync(&mut told), lines(&[("ui_detach", "s1")]));
-        h.ui_detach("s1"); // nobody left: nothing to say
+        h.ui_detach("s1", true); // nobody left: nothing to say
         assert_eq!(h.ui_sync(&mut told), "");
         assert!(told.is_empty());
     }
@@ -372,10 +436,10 @@ mod tests {
     fn a_phone_that_fell_behind_gets_the_whole_chat_again() {
         let h = hub();
         let mut told = HashSet::new();
-        h.ui_reask("s1"); // not watched: ignored
-        h.ui_attach("s1");
+        h.ui_reask("s1", None); // not watched: ignored
+        h.ui_attach("s1", None);
         h.ui_sync(&mut told);
-        h.ui_reask("s1");
+        h.ui_reask("s1", None);
         assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
     }
 
@@ -385,10 +449,10 @@ mod tests {
         // would stop updating a chat a phone is looking at.
         let h = hub();
         let mut told = HashSet::new();
-        h.ui_attach("s1");
+        h.ui_attach("s1", None);
         h.ui_sync(&mut told);
-        h.ui_detach("s1"); // phone B leaves...
-        h.ui_attach("s1"); // ...as phone A opens it
+        h.ui_detach("s1", true); // phone B leaves...
+        h.ui_attach("s1", None); // ...as phone A opens it
         assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
         assert!(told.contains("s1"));
     }
@@ -396,9 +460,86 @@ mod tests {
     #[test]
     fn a_new_bridge_connection_is_told_every_watched_chat() {
         let h = hub();
-        h.ui_attach("s1");
+        h.ui_attach("s1", None);
         h.ui_sync(&mut HashSet::new());
         let mut fresh = HashSet::new(); // Playdown restarted
         assert_eq!(h.ui_sync(&mut fresh), lines(&[("ui_attach", "s1")]));
+    }
+
+    /// A newer phone's attach, as web.rs passes it on.
+    fn v2(id: &str, have: &[(u64, &str)]) -> String {
+        serde_json::json!({ "op": "ui_attach", "id": id, "v": 2, "have": have }).to_string()
+    }
+
+    #[test]
+    fn a_newer_phone_s_own_attach_goes_to_playdown_first_time_and_again() {
+        let h = hub();
+        let mut told = HashSet::new();
+        let first = v2("s1", &[(0, "a"), (1, "b")]);
+        h.ui_attach("s1", Some(first.clone()));
+        assert_eq!(h.ui_sync(&mut told), format!("{first}\n"), "not a bare attach: Playdown sends only what it lacks");
+        assert!(told.contains("s1"));
+        let again = v2("s1", &[(0, "a"), (1, "b"), (2, "c")]);
+        h.ui_reask("s1", Some(again.clone()));
+        assert_eq!(h.ui_sync(&mut told), format!("{again}\n"));
+        assert_eq!(h.ui_sync(&mut told), "");
+        // It fell behind: it cannot say what it missed, so the whole chat.
+        h.ui_reask("s1", None);
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+        h.ui_detach("s1", false);
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_detach", "s1")]));
+    }
+
+    #[test]
+    fn two_newer_phones_each_get_what_they_lack_and_the_same_line_goes_once() {
+        let h = hub();
+        let mut told = HashSet::new();
+        let a = v2("s1", &[(0, "a")]);
+        let b = v2("s1", &[]);
+        h.ui_attach("s1", Some(a.clone()));
+        h.ui_attach("s1", Some(b.clone()));
+        h.ui_reask("s1", Some(a.clone()));
+        assert_eq!(h.ui_sync(&mut told), format!("{a}\n{b}\n"));
+        // Many at once: one whole window answers them all.
+        for n in 0..=LINES_WAITING as u64 {
+            h.ui_reask("s1", Some(v2("s1", &[(n, "x")])));
+        }
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+    }
+
+    #[test]
+    fn with_an_older_phone_on_the_same_chat_playdown_sends_it_whole() {
+        // An older phone takes every `ui` line as "the chat from `from` on":
+        // a reply with only the turns another phone lacks would cut its chat
+        // short, so as long as it watches, everyone is asked whole.
+        let h = hub();
+        let mut told = HashSet::new();
+        h.ui_attach("s1", None); // the page
+        h.ui_sync(&mut told);
+        h.ui_attach("s1", Some(v2("s1", &[(0, "a")])));
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+        h.ui_reask("s1", Some(v2("s1", &[(0, "a")])));
+        assert_eq!(h.ui_sync(&mut told), lines(&[("ui_attach", "s1")]));
+        // The page leaves: the newer phone's own line goes again.
+        h.ui_detach("s1", true);
+        let line = v2("s1", &[(0, "a"), (1, "b")]);
+        h.ui_reask("s1", Some(line.clone()));
+        assert_eq!(h.ui_sync(&mut told), format!("{line}\n"));
+        // A chat the page does not watch is not held back by it.
+        h.ui_attach("s2", None);
+        let other = v2("s3", &[]);
+        h.ui_attach("s3", Some(other.clone()));
+        let said = h.ui_sync(&mut told);
+        assert!(said.contains(&other) && said.contains(&ui_op("ui_attach", "s2")), "{said}");
+        assert!(!said.contains(&ui_op("ui_attach", "s3")), "{said}");
+    }
+
+    #[test]
+    fn a_newer_phone_is_asked_whole_after_playdown_restarts() {
+        let h = hub();
+        h.ui_attach("s1", Some(v2("s1", &[(0, "a")])));
+        h.ui_sync(&mut HashSet::new());
+        // Its line was for the old connection: a new one starts whole.
+        assert_eq!(h.ui_sync(&mut HashSet::new()), lines(&[("ui_attach", "s1")]));
     }
 }
