@@ -4,6 +4,18 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>Playdown Remote</title>
+<meta name="theme-color" content="#0d1117" />
+<link rel="icon" type="image/png" href="/icons/icon-192.png" />
+<!--app: an app on the home screen (full screen, own icon, own name). The server
+     sends this part on the HTTPS address only: an app made from a plain http
+     address would open without its link, where no pairing exists. -->
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Playdown" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<!--/app-->
 <link rel="stylesheet" href="/assets/xterm.css" />
 <style>
   /* Spacing uses margins, not flex `gap`: Safari 12 (iOS 12) has no flex gap. */
@@ -83,6 +95,21 @@
   .empty { color: #6e7681; font-size: 14px; padding: 40px 20px; text-align: center; }
   .ver { color: #484f58; font-size: 11px; text-align: center; padding: 14px 0 4px; }
   .ver button { background: none; border: 0; padding: 0; color: #6e7681; font: inherit; text-decoration: underline; cursor: pointer; }
+  /* Above a list that is still showing while the computer cannot be reached. */
+  .away {
+    margin-bottom: 14px; padding: 10px 12px; background: #161b22; border: 1px solid #30363d;
+    border-radius: 10px; color: #d29922; font-size: 13px; line-height: 1.4;
+  }
+  /* Said once to a paired device that is still in the browser. */
+  .hint {
+    display: flex; align-items: center; margin-bottom: 14px; padding: 10px 6px 10px 12px;
+    background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+    color: #8d96a0; font-size: 13px; line-height: 1.4;
+  }
+  .hint span { flex: 1; }
+  .hint button { flex-shrink: 0; margin-left: 8px; border: 0; font: inherit; cursor: pointer; }
+  .hint .go { padding: 7px 11px; border-radius: 8px; background: #238636; color: #fff; font-weight: 600; }
+  .hint .no { padding: 6px 8px; background: none; color: #6e7681; font-size: 15px; }
   /* Pairing: the screen a device sees before the computer knows it. */
   .pair { max-width: 340px; margin: 0 auto; padding: 36px 20px; text-align: center; }
   .pair h2 { color: #e6edf3; font-size: 18px; margin-bottom: 10px; }
@@ -678,6 +705,8 @@
   let pairNote = ""; // said above the code field: why this device is asked to pair
   // The QR in Playdown's Settings carries the code, so scanning it is enough.
   let linkCode = (location.hash.match(/pair=([0-9]{6})/) || [])[1] || "";
+  // Opened from the home screen, without the browser around it.
+  const STANDALONE = navigator.standalone === true || !!(window.matchMedia && matchMedia("(display-mode: standalone)").matches);
 
   const $ = (id) => document.getElementById(id);
   const online = () => ws && ws.readyState === 1;
@@ -2900,6 +2929,10 @@
     if (gate === "pair" && pairEls && root.contains(pairEls.input)) return notePair();
     root.innerHTML = "";
     if (gate === "pair") return drawPair(root);
+    // The list below is what the computer said last: say that it is out of reach.
+    if (gate === "unreachable" && sessions.length) root.appendChild(el("div", { className: "away", textContent: UNREACHABLE + " Trying again…" }));
+    const hint = installHint();
+    if (hint) root.appendChild(hint);
     if (!VIEW_ONLY && online()) {
       const acts = document.createElement("div");
       acts.className = "actions";
@@ -3052,6 +3085,53 @@
     if (term) term.blur(); // let the iOS keyboard close
   }
 
+  // --- an app on the home screen ---------------------------------------------
+  // A paired device that is still in the browser is told once how to keep the
+  // page as an app: a closed tab is then no longer a lost address.
+  const HINT = "playdown-remote.hint";
+  const IOS = /iPhone|iPod|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  let hintOff = false;
+  try { hintOff = localStorage.getItem(HINT) === "off"; } catch (e) { /* private mode */ }
+  let installOffer = null; // Chrome's offer to install, kept for the button
+
+  function closeHint() {
+    hintOff = true; installOffer = null;
+    try { localStorage.setItem(HINT, "off"); } catch (e) { /* private mode: it comes back next time */ }
+    if (view === "list") renderList();
+  }
+
+  function installHint() {
+    if (hintOff || STANDALONE || way !== "device" || !(installOffer || IOS)) return null;
+    const kids = [];
+    if (installOffer) {
+      kids.push(el("span", { textContent: "Use it as an app: it opens from the home screen, no address to remember." }));
+      kids.push(el("button", {
+        className: "go", textContent: "Install app",
+        onclick: () => {
+          const offer = installOffer;
+          closeHint(); // asked once, whatever the answer
+          try { offer.prompt(); } catch (e) { /* the browser withdrew the offer */ }
+        },
+      }));
+    } else {
+      // iOS has no install button for a page to press. Its home screen app does
+      // not always share what Safari stored, so it may ask for a code itself.
+      kids.push(el("span", { textContent: "Use it as an app: tap Share, then Add to Home Screen. If the app asks for a code, pair it once more: it keeps its own pairing." }));
+    }
+    const no = el("button", { className: "no", textContent: "✕", onclick: closeHint });
+    no.setAttribute("aria-label", "Hide this tip");
+    kids.push(no);
+    return el("div", { className: "hint" }, kids);
+  }
+
+  addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault(); // no banner of the browser's own: the hint has the button
+    installOffer = e;
+    // Not while a code is being typed: the hint is not shown there anyway.
+    if (view === "list" && gate !== "pair") renderList();
+  });
+  addEventListener("appinstalled", closeHint);
+
   // The computer runs with another mode or version than this page was made
   // with. A paired page comes back by itself after a restart, so nobody loads
   // it again: it would go on showing keys the computer now ignores, or hide
@@ -3071,8 +3151,24 @@
     if (tried === said) return false;
     // Cannot remember that it tried: do not start.
     try { sessionStorage.setItem(RELOADED, said); } catch (e) { return false; }
-    location.reload();
+    freshCopy().then(() => location.reload());
     return true;
+  }
+
+  // The copy of the page that the phone keeps is as old as this page, and on
+  // a slow network the reload would be answered from it. So it is replaced
+  // first. "?fresh" tells the service worker to stay out of this request: it
+  // has to bring the computer's answer, never the copy.
+  function freshCopy() {
+    if (!SECURE || !window.caches) return Promise.resolve();
+    const work = fetch("/?fresh=1", { cache: "no-store" }).then((r) => {
+      if (!r.ok) return null;
+      return caches.keys().then((names) => Promise.all(names
+        .filter((n) => n.indexOf("playdown-remote-") === 0)
+        .map((n) => caches.open(n).then((c) => c.put("/", r.clone())))));
+    });
+    const patience = new Promise((done) => setTimeout(done, 8000));
+    return Promise.race([work, patience]).catch(() => { /* then the reload has to do */ });
   }
 
   // --- paired devices --------------------------------------------------------
@@ -3092,8 +3188,7 @@
       const model = ((ua.match(/Android [^;)]*; ?([^;)]+?)(?: Build\/|\))/) || [])[1] || "").trim();
       n = model && model !== "K" ? model : "Android"; // Chrome hides the model as "K"
     }
-    const app = navigator.standalone === true || (window.matchMedia && matchMedia("(display-mode: standalone)").matches);
-    return n + (app ? " app" : "");
+    return n + (STANDALONE ? " app" : "");
   }
 
   function dropLinkCode() {
@@ -3101,6 +3196,29 @@
     if (!/pair=/.test(location.hash)) return;
     // A code in the address is used once: it must not come back on reload.
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* it stays */ }
+  }
+
+  // Ask the computer something and wait only so long. A computer that is
+  // asleep does not refuse: it says nothing, and a browser waits a minute or
+  // more before it gives up. Resolves to { status, body } (body: the JSON, or
+  // null), or to null when no answer came in time. An answer that comes
+  // later is dropped.
+  function ask(url, opts, ms) {
+    const stop = window.AbortController ? new AbortController() : null; // Safari 12.0 has none
+    const o = Object.assign({ credentials: "same-origin", cache: "no-store" }, opts);
+    if (stop) o.signal = stop.signal;
+    return new Promise((done) => {
+      // Without the abort the request would stay open, and a handful of those
+      // is all a browser allows per address.
+      const timer = setTimeout(() => { done(null); if (stop) stop.abort(); }, ms);
+      fetch(url, o)
+        .then((r) => r.text().then((text) => {
+          let body = null;
+          try { body = JSON.parse(text); } catch (e) { /* no JSON in it: fine */ }
+          return { status: r.status, body: body };
+        }))
+        .then((res) => { clearTimeout(timer); done(res); }, () => { clearTimeout(timer); done(null); });
+    });
   }
 
   // Looking again in a moment. One at a time: a second one would end in a
@@ -3115,12 +3233,9 @@
   async function enter() {
     clearTimeout(enterTimer);
     const run = ++enterRun;
-    let r = null, info = null;
-    try {
-      r = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" });
-      if (r.status === 200) info = await r.json();
-    } catch (e) { /* not reachable, or not our computer answering */ }
+    const r = await ask("/api/session", {}, 5000);
     if (run !== enterRun) return; // a later look took over
+    const info = r && r.status === 200 ? r.body : null;
     if (info && info.device) {
       device = info.device; way = "device"; gate = ""; justPaired = false;
       dropLinkCode();
@@ -3201,15 +3316,12 @@
     if (code.length !== 6) { pairEls.msg.textContent = "The code has 6 digits."; return; }
     pairBusy = true;
     pairEls.input.value = code; pairEls.button.disabled = true; pairEls.msg.textContent = "";
-    let r = null, j = null;
-    try {
-      r = await fetch("/api/pair", {
-        method: "POST", credentials: "same-origin", cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: code, name: deviceName() }),
-      });
-      j = await r.json();
-    } catch (e) { /* not reachable, or not our computer answering */ }
+    const r = await ask("/api/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: code, name: deviceName() }),
+    }, 10000);
+    const j = r && r.body;
     pairBusy = false;
     if (r && r.status === 200) {
       pairEls = null; gate = ""; justPaired = true;
@@ -3230,24 +3342,67 @@
 
   async function forget() {
     if (!confirm("Forget this device? It will need a new code from your computer to come back.")) return;
-    let r = null;
-    try { r = await fetch("/api/unpair", { method: "POST", credentials: "same-origin", cache: "no-store" }); } catch (e) { /* not reachable */ }
+    const r = await ask("/api/unpair", { method: "POST" }, 8000);
     if (r && (r.status === 204 || r.status === 401)) return showPair("");
     alert("Can't reach your computer, so this device is still paired there. Try again when it is back.");
   }
+
+  // A computer that goes to sleep does not close the connection: nothing
+  // arrives any more, and nothing says so. When the connection of a paired
+  // device has been quiet for a while, the computer is asked over a request
+  // of its own (a long transfer on the connection must not look like
+  // silence). Two of those unanswered, and the connection is taken for lost.
+  const QUIET = 15000;
+  let quietTimer = 0;
+  function heard(sock) {
+    clearTimeout(quietTimer);
+    if (way === "device" && ws === sock) quietTimer = setTimeout(() => stillThere(sock, 1), QUIET);
+  }
+  async function stillThere(sock, more) {
+    clearTimeout(quietTimer);
+    if (ws !== sock || sock.readyState !== 1) return;
+    const r = await ask("/api/session", {}, 5000);
+    if (ws !== sock || sock.readyState !== 1) return; // closed or replaced meanwhile
+    // Any answer of the companion will do. 5xx is the proxy in front of it,
+    // speaking for a companion that is gone.
+    if (r && r.status < 500) return heard(sock);
+    if (more > 0) return stillThere(sock, more - 1);
+    lost(sock);
+  }
+  // Give a connection up without waiting for it to notice, and look again.
+  function lost(sock) {
+    if (ws !== sock) return;
+    sock.onopen = sock.onclose = sock.onmessage = null;
+    try { sock.close(); } catch (e) { /* already closed */ }
+    clearTimeout(quietTimer);
+    $("conn").classList.remove("up");
+    // It did not answer more than once: say so now, not after one more try.
+    gate = "unreachable";
+    if (view === "list") renderList();
+    enter();
+  }
+  // Back on screen after a while: ask right away instead of at the next turn.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && way === "device" && online()) stillThere(ws, 1);
+  });
 
   function connect() {
     let opened = false;
     // The link of this run carries its token. A paired device sends none: the
     // browser adds its cookie.
     const how = way === "token" ? `?token=${token}` : "";
-    ws = new WebSocket(`${SECURE ? "wss" : "ws"}://${location.host}/ws${how}`);
+    const sock = ws = new WebSocket(`${SECURE ? "wss" : "ws"}://${location.host}/ws${how}`);
+    // The computer answered a moment ago, but may be gone by now: a
+    // connection that does not open is not waited for forever either.
+    const opening = way === "device" ? setTimeout(() => { if (sock.readyState === 0) lost(sock); }, 8000) : 0;
     ws.onopen = () => {
+      clearTimeout(opening); heard(sock);
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
       if (view === "chat" && chat.id) { chat.wait = true; chat.asked = {}; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
     };
     ws.onclose = async () => {
+      clearTimeout(opening); clearTimeout(quietTimer);
       $("conn").classList.remove("up");
       // A paired device asks the computer first: it may have been removed there.
       if (way === "device") { enterSoon(); return; }
@@ -3265,6 +3420,7 @@
       setTimeout(connect, 2000);
     };
     ws.onmessage = (m) => {
+      heard(sock);
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
       if (ev.ev === "hello") {
@@ -3335,6 +3491,10 @@
   renderHeader();
   if (way === "token") connect();
   else if (SECURE) enter();
+  // Keeps a copy of this page on the phone, so the app can open and say what
+  // is wrong while the computer cannot be reached. The plain http addresses
+  // stay as they are.
+  if (SECURE && "serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(function () { /* it works without */ });
 </script>
 </body>
 </html>
