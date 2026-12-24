@@ -7,8 +7,8 @@
 //! computer).
 
 use crate::bridge::Hub;
-use crate::control::{Control, Paired};
-use crate::devices::DeviceInfo;
+use crate::control::{Asked, Control, Decision, Paired};
+use crate::devices::{Access, DeviceInfo, Kind};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
@@ -38,6 +38,72 @@ const ICON_MASKABLE: &[u8] = include_bytes!("../assets/icons/icon-maskable-512.p
 /// The cookie of a paired device. `__Host-` makes the browser hold it to this
 /// host over HTTPS only, whatever the attributes say.
 const COOKIE: &str = "__Host-playdown_device";
+/// What an app can expect of this companion, in `/info` and in `hello`.
+/// 1: pairing by token, and the terminal and chat messages the page uses.
+/// 2: also `rpc` (Playdown's file and meter commands, answered by
+///    `rpc_result`), `workspaces`, and terminal output only for the sessions
+///    a connection attached.
+pub const PROTO: u32 = 2;
+
+/// The `rpc` commands an app may send, by what they do. Playdown holds the
+/// same list (src-tauri/src/rpc.rs) and checks again: this one stops a
+/// request early, and keeps a look-only device from writing even if that
+/// side had a bug.
+const RPC_READ: &[&str] = &[
+    "list_dir_tree", "is_dir", "read_file", "fs_read_stamped", "read_image_data_url",
+    "search_in_files", "is_git_repo", "git_head_content", "sys_sample", "top_processes",
+    "agent_meters", "agent_usage", "agent_providers", "default_shell", "fs_watch", "fs_unwatch",
+];
+const RPC_WRITE: &[&str] = &[
+    "write_file", "fs_write_stamped", "create_file", "create_dir", "rename_path", "delete_path",
+    "kill_process", "workspace_open", "import_file",
+];
+
+/// Largest `rpc` request forwarded (a saved file travels inside one).
+const MAX_RPC: usize = 16 * 1024 * 1024;
+
+/// Why an `rpc` request is refused here, if it is.
+fn rpc_refusal(cmd: &str, len: usize, view_only: bool) -> Option<&'static str> {
+    if len > MAX_RPC {
+        Some("request too large")
+    } else if RPC_READ.contains(&cmd) {
+        None
+    } else if RPC_WRITE.contains(&cmd) {
+        view_only.then_some("this device is view-only")
+    } else {
+        Some("not available remotely")
+    }
+}
+
+/// A connection that sent nothing for this long is gone: a phone that fell
+/// asleep or lost its network never says goodbye. The page and the app ask
+/// "still there?" every 10 to 15 seconds, so this is three of those missed.
+/// Until then it would count as a viewer and hold the terminal it last sized.
+const IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn idle_expired(last_heard: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(last_heard) > IDLE_LIMIT
+}
+
+/// Terminals one connection can have open at once. Far above what a device
+/// shows; opening one more starts the list over.
+const ATTACHED_MOST: usize = 64;
+
+/// Terminal bytes: live output, or the replay after `attach`. Base64 holds
+/// no quote, so the payload cannot make another line look like these.
+fn is_terminal_data(line: &str) -> bool {
+    line.contains("\"ev\":\"output\"") || line.contains("\"ev\":\"scrollback\"")
+}
+
+/// The session of an `output` or `scrollback` line.
+fn term_id(line: &str) -> Option<&str> {
+    let at = line.find("\"id\":\"")? + 6;
+    let rest = &line[at..];
+    Some(&rest[..rest.find('"')?])
+}
+/// How long an app that asks to be let in waits for a person's answer.
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 /// 400 days, the longest a browser keeps a cookie. Renewed on every visit.
 const COOKIE_AGE: u64 = 34_560_000;
 
@@ -93,6 +159,9 @@ pub async fn serve(
         .route("/api/session", get(api_session))
         .route("/api/pair", post(api_pair).layer(DefaultBodyLimit::max(4096)))
         .route("/api/unpair", post(api_unpair).layer(DefaultBodyLimit::max(4096)))
+        // For an app, not for the page: these answer on every address.
+        .route("/info", get(info))
+        .route("/pair", post(app_pair).layer(DefaultBodyLimit::max(4096)))
         .with_state(state);
 
     // With the address of whoever connected: the cookie of a paired device is
@@ -105,6 +174,26 @@ pub async fn serve(
 /// be this computer itself.
 fn via_https(peer: &SocketAddr, headers: &HeaderMap) -> bool {
     peer.ip().is_loopback() && headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
+}
+
+/// How a request reached us: "https" (Tailscale Serve), "tailscale" (straight
+/// to our port over the tailnet) or "lan". Only the last one is not encrypted
+/// on its way.
+fn way_in(peer: &SocketAddr, headers: &HeaderMap) -> &'static str {
+    if via_https(peer, headers) {
+        return "https";
+    }
+    let std::net::IpAddr::V4(ip) = peer.ip().to_canonical() else { return "lan" };
+    let cgnat = |ip: std::net::Ipv4Addr| ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
+    // Tailscale's addresses are 100.64.0.0/10. A network may hand those out
+    // itself (some providers do): when our own address on the network is one
+    // of them, such a peer proves nothing, and is taken for the lesser.
+    let lan_is_cgnat = matches!(local_ip_address::local_ip(), Ok(std::net::IpAddr::V4(own)) if cgnat(own) && !crate::tailscale_ips().contains(&std::net::IpAddr::V4(own)));
+    if cgnat(ip) && !crate::tailscale_ips().is_empty() && !lan_is_cgnat {
+        "tailscale"
+    } else {
+        "lan"
+    }
 }
 
 /// The request was made by our own page. Without this check another site
@@ -134,13 +223,19 @@ fn set_cookie(value: &str, max_age: u64) -> String {
     format!("{COOKIE}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict")
 }
 
-/// The paired device this request comes from, with its cookie value.
+/// The paired browser device this request comes from, with its cookie value.
 fn device_of<'a>(peer: &SocketAddr, headers: &'a HeaderMap, st: &AppState) -> Option<(&'a str, DeviceInfo)> {
     if !via_https(peer, headers) {
         return None;
     }
     let value = cookie_value(headers, COOKIE)?;
-    Some((value, st.ctl.devices.verify(value)?))
+    // An app's token is no cookie: it gets in by `dt` only.
+    Some((value, st.ctl.devices.verify(value).filter(|d| d.kind == Kind::Browser)?))
+}
+
+/// May whoever this is only look? The companion's own mode, or the device's.
+fn looks_only(st: &AppState, device: Option<&DeviceInfo>) -> bool {
+    st.view_only || device.is_some_and(|d| d.access == Access::View)
 }
 
 /// An answer of the `/api/` routes: JSON that no cache may keep.
@@ -169,7 +264,7 @@ async fn api_session(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: Header
             json!({
                 "device": { "id": device.id, "name": device.name },
                 "version": env!("CARGO_PKG_VERSION"),
-                "view_only": st.view_only,
+                "view_only": looks_only(&st, Some(&device)),
             }),
         ),
         None => api(StatusCode::UNAUTHORIZED, None, json!({ "error": "not_paired" })),
@@ -223,6 +318,94 @@ async fn api_unpair(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
     res
 }
 
+/// What an app asks before anything else: is this a Playdown, and is it
+/// letting devices in right now? No secret is in it, and it answers anyone.
+async fn info(State(st): State<AppState>) -> Response {
+    api(
+        StatusCode::OK,
+        None,
+        json!({
+            "name": crate::computer_name(),
+            "proto": PROTO,
+            "version": env!("CARGO_PKG_VERSION"),
+            "pairing": st.ctl.pairing.status(crate::devices::now()).is_some(),
+        }),
+    )
+}
+
+/// An app asks to be let in, with the code from the QR. The answer waits for
+/// a person on the computer, and brings the app's token when they say yes.
+async fn app_pair(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+    body: Bytes,
+) -> Response {
+    let no = |status: StatusCode, error: &str| api(status, None, json!({ "error": error }));
+    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return no(StatusCode::BAD_REQUEST, "bad_request");
+    };
+    let text = |key: &str| req[key].as_str().unwrap_or("");
+    let (code, nonce, name, platform) = (text("code"), text("nonce"), text("deviceName"), text("platform"));
+    // The digits a person compares are made from it: it has to be something.
+    let plain_nonce = nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !(8..=64).contains(&nonce.len()) || !plain_nonce {
+        return no(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let (pid, answer) = match st.ctl.ask(code, name, platform, nonce, way_in(&peer, &headers)) {
+        Asked::Refused => return no(StatusCode::FORBIDDEN, "invalid_or_expired"),
+        Asked::Busy => return no(StatusCode::TOO_MANY_REQUESTS, "busy"),
+        Asked::Full => return no(StatusCode::CONFLICT, "full"),
+        Asked::Wait { pid, answer } => (pid, answer),
+    };
+    // The app can stop waiting at any moment: it closes the connection, and
+    // this future is dropped where it stands. The request ends all the same.
+    struct Waiting {
+        ctl: Arc<Control>,
+        pid: u64,
+        end: &'static str,
+    }
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.ctl.finish(self.pid, self.end);
+        }
+    }
+    let mut waiting = Waiting { ctl: st.ctl.clone(), pid, end: "left" };
+    match tokio::time::timeout(ANSWER_WITHIN, answer).await {
+        Ok(Ok(Decision::Approve(access))) => match st.ctl.admit(name, platform, access) {
+            Ok((device, token)) => {
+                waiting.end = "approved";
+                api(
+                    StatusCode::OK,
+                    None,
+                    json!({
+                        "token": token,
+                        "access": access.as_str(),
+                        "deviceId": device.id,
+                        "computerName": crate::computer_name(),
+                    }),
+                )
+            }
+            Err(crate::devices::Full) => {
+                waiting.end = "full";
+                no(StatusCode::CONFLICT, "full")
+            }
+        },
+        Ok(Ok(Decision::Deny)) => {
+            waiting.end = "denied";
+            no(StatusCode::FORBIDDEN, "declined")
+        }
+        Ok(Ok(Decision::Cancelled)) | Ok(Err(_)) => {
+            waiting.end = "cancelled";
+            no(StatusCode::CONFLICT, "cancelled")
+        }
+        Err(_) => {
+            waiting.end = "timeout";
+            no(StatusCode::REQUEST_TIMEOUT, "timeout")
+        }
+    }
+}
+
 fn js(body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, "application/javascript")], body).into_response()
 }
@@ -265,8 +448,10 @@ fn without_app_tags(page: &str) -> String {
 async fn page(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, State(st): State<AppState>) -> Response {
     // The token itself never reaches the server via the page URL (it lives in
     // the #fragment); only the WS handshake carries it.
+    // A paired device may be allowed less than the companion as a whole.
+    let device = device_of(&peer, &headers, &st).map(|(_, device)| device);
     let body = PAGE
-        .replace("__VIEW_ONLY__", if st.view_only { "true" } else { "false" })
+        .replace("__VIEW_ONLY__", if looks_only(&st, device.as_ref()) { "true" } else { "false" })
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"));
     let body = if via_https(&peer, &headers) { body } else { without_app_tags(&body) };
     ([ASK_EVERY_TIME], Html(body)).into_response()
@@ -283,10 +468,14 @@ pub(crate) fn same_secret(given: &str, expected: &str) -> bool {
 
 /// Lets the page tell a wrong token (a link from an earlier run - the token
 /// changes on every start) apart from an unreachable server: a refused
-/// WebSocket looks the same either way.
+/// WebSocket looks the same either way. An app asks with its own token
+/// (`dt`) to tell "removed" from "cannot be reached".
 async fn auth(Query(q): Query<HashMap<String, String>>, State(st): State<AppState>) -> StatusCode {
-    let given = q.get("token").map(String::as_str).unwrap_or("");
-    if same_secret(given, &st.token) {
+    let known = match q.get("dt") {
+        Some(dt) => st.ctl.devices.verify(dt).is_some_and(|d| d.kind == Kind::App),
+        None => same_secret(q.get("token").map(String::as_str).unwrap_or(""), &st.token),
+    };
+    if known {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED
@@ -305,24 +494,37 @@ async fn ws_upgrade(
         if !same_secret(given, &st.token) {
             return (StatusCode::UNAUTHORIZED, "bad token").into_response();
         }
-        return ws.on_upgrade(move |socket| client(socket, st, None));
+        return ws.on_upgrade(move |socket| client(socket, st, None, ""));
+    }
+    // A paired app: the token it was given when a person let it in. Good on
+    // every address. A cookie device's secret is not accepted here: it never
+    // leaves the HTTPS address.
+    if let Some(given) = q.get("dt") {
+        let via = way_in(&peer, &headers);
+        return match st.ctl.devices.verify(given).filter(|d| d.kind == Kind::App) {
+            Some(device) => ws.on_upgrade(move |socket| client(socket, st, Some(device), via)),
+            None => (StatusCode::UNAUTHORIZED, "not paired").into_response(),
+        };
     }
     // A paired device: its cookie, through the HTTPS address, from our page.
     if same_origin(&headers) {
         if let Some((_, device)) = device_of(&peer, &headers, &st) {
-            return ws.on_upgrade(move |socket| client(socket, st, Some(device)));
+            return ws.on_upgrade(move |socket| client(socket, st, Some(device), "https"));
         }
     }
     (StatusCode::UNAUTHORIZED, "bad token").into_response()
 }
 
-async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
+async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via: &'static str) {
+    // Fixed for the life of this connection: when what the device may do is
+    // changed, its connections are closed and it comes back in the new mode.
+    let view_only = looks_only(&st, device.as_ref());
     // A paired device shows as online for as long as it is attached, and is
     // cut off the moment it is removed. Listening starts before the device is
     // counted in, so a removal in between is not missed.
     let mut removals = st.ctl.devices.removals();
     let _online = match &device {
-        Some(d) => match st.ctl.devices.connect(&d.id) {
+        Some(d) => match st.ctl.devices.connect_via(&d.id, via) {
             Some(online) => Some(online),
             None => return, // removed since the cookie was checked
         },
@@ -344,6 +546,17 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
     st.hub.report_viewers();
     let _viewer = ViewerGuard(st.hub.clone());
 
+    // An app may ask Playdown for files and meters (`rpc`). The page never
+    // does, so a browser has no way to: not on the link of this run, not as a
+    // paired device. Held to the end: dropping it tells Playdown the app left.
+    let (asker, mut answers) = match device.as_ref().filter(|d| d.kind == Kind::App) {
+        Some(_) => {
+            let (asker, answers) = st.hub.asker();
+            (Some(asker), Some(answers))
+        }
+        None => (None, None),
+    };
+
     let (mut tx, mut rx) = {
         use futures_util_split::split_ws;
         split_ws(socket)
@@ -360,7 +573,8 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
         // page comes back by itself after a restart, also one that changed
         // --view-only or the version.
         "version": env!("CARGO_PKG_VERSION"),
-        "view_only": st.view_only,
+        "proto": PROTO,
+        "view_only": view_only,
         // The name this device is paired under; null on the link of this run.
         "device": device.as_ref().map(|d| d.name.as_str()),
     });
@@ -377,6 +591,18 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
         }
     }
 
+    // The open windows of Playdown, for an app that shows projects.
+    let snap = st.hub.last_workspaces.lock().unwrap().clone();
+    if let Some(snap) = snap {
+        if tx.send_text(snap).await.is_err() {
+            return;
+        }
+    }
+    // Terminals this connection opened: only their output is sent to it.
+    // With several projects open, everything to everyone costs a phone its
+    // battery for bytes it never shows.
+    let mut attached: std::collections::HashSet<String> = Default::default();
+
     // Chat-UI sessions this phone watches, released on every exit path.
     struct UiWatch(std::sync::Arc<crate::bridge::Hub>, std::collections::HashSet<String>);
     impl Drop for UiWatch {
@@ -389,24 +615,45 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
     let mut watching = UiWatch(st.hub.clone(), Default::default());
 
     let mut events = st.hub.events.subscribe();
+    let mut last_heard = std::time::Instant::now();
+    let mut idle = tokio::time::interval(IDLE_CHECK);
     loop {
         tokio::select! {
+            // Silent for too long: gone without a goodbye. Leaving here runs
+            // the guards above, so the viewer count, the watches and the
+            // device's "online" are let go now, not when the network notices.
+            _ = idle.tick() => {
+                if idle_expired(last_heard, std::time::Instant::now()) { break; }
+            }
+            // What Playdown answered to this app, and to no other.
+            answer = async {
+                match answers.as_mut() {
+                    Some(waiting) => waiting.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(line) = answer else { break };
+                if tx.send_text(line).await.is_err() { break; }
+            }
             gone = removals.recv(), if watch_removals => {
                 use tokio::sync::broadcast::error::RecvError;
                 let mine = device.as_ref().map(|d| d.id.as_str()).unwrap_or("");
                 match gone {
+                    // Removed, or allowed something else from now on.
                     Ok(id) if id == mine => break,
                     Ok(_) => {}
-                    // Some removals went by unseen: look instead.
-                    Err(RecvError::Lagged(_)) => {
-                        if !st.ctl.devices.contains(mine) { break; }
-                    }
+                    // Some went by unseen, and one may have been ours: close.
+                    // A device that is still paired comes back by itself.
+                    Err(RecvError::Lagged(_)) => break,
                     Err(RecvError::Closed) => watch_removals = false,
                 }
             }
             ev = events.recv() => {
                 match ev {
                     Ok(line) => {
+                        if is_terminal_data(&line) && !term_id(&line).is_some_and(|id| attached.contains(id)) {
+                            continue;
+                        }
                         if tx.send_text(line).await.is_err() { break; }
                     }
                     // This phone fell behind and missed some updates: the
@@ -420,10 +667,53 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
                 }
             }
             msg = rx.next_msg() => {
-                let Some(Ok(Message::Text(text))) = msg else { break };
-                let Ok(req) = serde_json::from_str::<serde_json::Value>(text.as_str()) else { continue };
-                match req["op"].as_str().unwrap_or("") {
-                    "sessions" | "attach" => {
+                let Some(Ok(msg)) = msg else { break };
+                // Anything at all says the other side is alive.
+                last_heard = std::time::Instant::now();
+                let text = match msg {
+                    Message::Text(text) => text,
+                    Message::Close(_) => break,
+                    // Ping and pong frames of a native client, and bytes: no request.
+                    _ => continue,
+                };
+                let Ok(mut req) = serde_json::from_str::<serde_json::Value>(text.as_str()) else { continue };
+                let op = req["op"].as_str().unwrap_or("").to_string();
+                match op.as_str() {
+                    // "Still there?" The answer is also how the page and an
+                    // app find out that the computer went to sleep.
+                    "ping" => {
+                        if tx.send_text(r#"{"ev":"pong"}"#.to_string()).await.is_err() { break; }
+                    }
+                    // One of Playdown's file or meter commands, for an app.
+                    // The answer comes back as `rpc_result` with the same `rid`.
+                    "rpc" => {
+                        let why = match &asker {
+                            None => Some("not available on this connection"),
+                            Some(_) => rpc_refusal(req["cmd"].as_str().unwrap_or(""), text.len(), view_only)
+                                // Said now: a request that waits for Playdown would never be answered.
+                                .or_else(|| (!*st.hub.connected.lock().unwrap()).then_some("Playdown is not running")),
+                        };
+                        let Some(asker) = asker.as_ref().filter(|_| why.is_none()) else {
+                            let no = json!({ "ev": "rpc_result", "rid": req["rid"], "ok": false, "error": why });
+                            if tx.send_text(no.to_string()).await.is_err() { break; }
+                            continue;
+                        };
+                        // Ours, never the device's: which connection gets the
+                        // answer, and whether it may write.
+                        req["cid"] = json!(asker.cid);
+                        req["ro"] = json!(view_only);
+                        let _ = st.hub.to_bridge.send(req.to_string()).await;
+                    }
+                    "sessions" => {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
+                    "attach" => {
+                        if let Some(id) = ui_id(&req) {
+                            if attached.len() >= ATTACHED_MOST {
+                                attached.clear();
+                            }
+                            attached.insert(id.to_string());
+                        }
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     // Watching a chat-UI session changes nothing on the
@@ -461,13 +751,13 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
                     // (A message may carry photos and files: bounded, not unlimited.)
                     "ui_send" | "ui_allow" | "ui_deny" | "ui_interrupt" | "ui_mode" | "ui_model"
                     | "ui_effort" | "ui_open"
-                        if !st.view_only && text.len() <= MAX_UI_REQUEST =>
+                        if !view_only && text.len() <= MAX_UI_REQUEST =>
                     {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     // Anything that mutates the desktop (typing, PTY reflow,
                     // tab management) is blocked for view-only watchers.
-                    "input" | "resize" | "open" | "close" if !st.view_only => {
+                    "input" | "resize" | "open" | "close" | "rename" if !view_only => {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     _ => {}
@@ -546,7 +836,7 @@ mod tests {
     use super::*;
     use crate::devices::Devices;
     use crate::https;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -639,19 +929,88 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+    /// A companion with no Playdown at the other end of the bridge.
     async fn server() -> Server {
+        serve_test(false, false).await.0
+    }
+
+    /// `playdown`: the bridge socket is there before the companion looks for
+    /// it, so it connects at once; the listener is ours to answer on.
+    async fn serve_test(view_only: bool, playdown: bool) -> (Server, Option<tokio::net::UnixListener>) {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("playdown-remote-test-web-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let devices = Devices::load(dir.join("remote-devices.json"));
         let ready = https::State::Ready { url: "https://mac.tail1234.ts.net/".into() };
-        let ctl = Control::new(true, false, TOKEN.into(), devices, ready);
+        let ctl = Control::new(true, false, TOKEN.into(), 7423, devices, ready);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        let hub = crate::bridge::start(dir.join("no-bridge.sock").to_string_lossy().into_owned());
-        tokio::spawn(serve(listener, TOKEN.into(), hub, false, ctl.clone()));
-        Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }
+        // A short name: a socket path has room for about a hundred bytes.
+        let socket = dir.join("b.sock");
+        let bridge = playdown.then(|| tokio::net::UnixListener::bind(&socket).unwrap());
+        let hub = crate::bridge::start(socket.to_string_lossy().into_owned(), view_only);
+        tokio::spawn(serve(listener, TOKEN.into(), hub, view_only, ctl.clone()));
+        (Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }, bridge)
+    }
+
+    /// Playdown, at the other end of the bridge socket.
+    struct Playdown {
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl Playdown {
+        /// The next line the companion sends, whatever it is.
+        async fn line(&mut self) -> serde_json::Value {
+            let wait = std::time::Duration::from_secs(5);
+            let line = tokio::time::timeout(wait, self.lines.next_line()).await.expect("a line from the companion");
+            serde_json::from_str(&line.unwrap().unwrap()).unwrap()
+        }
+
+        /// The next line with this `op`. What comes before it is skipped.
+        async fn next(&mut self, op: &str) -> serde_json::Value {
+            loop {
+                let line = self.line().await;
+                if line["op"] == op {
+                    return line;
+                }
+            }
+        }
+
+        async fn say(&mut self, line: serde_json::Value) {
+            self.write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+    }
+
+    async fn server_and_playdown(view_only: bool) -> (Server, Playdown) {
+        let (s, bridge) = serve_test(view_only, true).await;
+        let wait = std::time::Duration::from_secs(5);
+        let (stream, _) = tokio::time::timeout(wait, bridge.unwrap().accept()).await.expect("the companion connects").unwrap();
+        let (read, write) = stream.into_split();
+        (s, Playdown { lines: tokio::io::BufReader::new(read).lines(), write })
+    }
+
+    /// Send one text frame as a client does. A client's frame is masked; a
+    /// mask of zeros leaves the text as it is.
+    async fn say(stream: &mut tokio::net::TcpStream, line: serde_json::Value) {
+        let text = line.to_string();
+        let mut frame = vec![0x81];
+        if text.len() < 126 {
+            frame.push(0x80 | text.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(text.as_bytes());
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    /// The next frame, when one comes within a moment.
+    async fn frame_soon(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+        tokio::time::timeout(std::time::Duration::from_millis(400), first_frame(stream)).await.ok()
     }
 
     impl Server {
@@ -928,6 +1287,475 @@ mod tests {
         let first = hello(link).await;
         assert_eq!(first["device"], serde_json::Value::Null);
         assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    /// The first text frame the server sends on an accepted socket.
+    async fn first_frame(stream: &mut tokio::net::TcpStream) -> serde_json::Value {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 0x81);
+        let len = if head[1] == 126 {
+            let mut more = [0u8; 2];
+            stream.read_exact(&mut more).await.unwrap();
+            u16::from_be_bytes(more) as usize
+        } else {
+            head[1] as usize
+        };
+        let mut text = vec![0u8; len];
+        stream.read_exact(&mut text).await.unwrap();
+        serde_json::from_slice(&text).unwrap()
+    }
+
+    const APP: &str = r#""deviceName":"Pixel 8","platform":"Android 14","nonce":"0123456789abcdef""#;
+
+    impl Server {
+        fn app_code(&self) -> String {
+            self.ctl.pairing.status(crate::devices::now()).unwrap().app_code
+        }
+
+        /// What an app sends to be let in, straight to the port as from the
+        /// network: no proxy, no page.
+        fn ask(&self, code: &str) -> reqwest::RequestBuilder {
+            self.http.post(format!("{}/pair", self.base)).body(format!(r#"{{"code":"{code}",{APP}}}"#))
+        }
+
+        /// Ask, and have the person answer as soon as they are asked.
+        async fn ask_and_answer(&self, code: &str, approve: bool, access: Access) -> (u16, serde_json::Value) {
+            let asking = tokio::spawn(self.ask(code).send());
+            while !asking.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                self.ctl.run(crate::control::Command::Decide { pid: None, approve, access });
+            }
+            let res = asking.await.unwrap().unwrap();
+            (res.status().as_u16(), res.json().await.unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn anyone_may_ask_what_this_is_and_whether_pairing_is_open() {
+        let s = server().await;
+        let ask = || async { s.http.get(format!("{}/info", s.base)).send().await.unwrap().json::<serde_json::Value>().await.unwrap() };
+        let closed = ask().await;
+        assert_eq!(closed["proto"], PROTO);
+        assert_eq!(closed["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(closed["pairing"], false);
+        assert!(closed["name"].as_str().is_some_and(|n| !n.is_empty() && !n.contains('.')), "{closed}");
+        // Nothing in it tells a device how to get in.
+        assert_eq!(closed.as_object().unwrap().len(), 4);
+        s.open_pairing();
+        assert_eq!(ask().await["pairing"], true);
+        s.ctl.close_pairing();
+        assert_eq!(ask().await["pairing"], false);
+    }
+
+    #[tokio::test]
+    async fn an_app_gets_its_token_after_a_yes_and_comes_in_with_it() {
+        let s = server().await;
+        s.open_pairing();
+        let (status, body) = s.ask_and_answer(&s.app_code(), true, Access::View).await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["token"].as_str().unwrap().to_string();
+        assert_eq!(body["access"], "view");
+        assert!(body["computerName"].as_str().is_some_and(|n| !n.is_empty()));
+        let list = s.ctl.devices.snapshot();
+        assert_eq!(list.len(), 1);
+        assert_eq!(body["deviceId"], list[0].id);
+        assert_eq!((list[0].name.as_str(), list[0].platform.as_str(), list[0].kind, list[0].access), ("Pixel 8", "Android 14", Kind::App, Access::View));
+
+        // Straight to the port, as from the Wi-Fi: no proxy, no page, no cookie.
+        let (status, mut socket) = s.ws(&format!("/ws?dt={token}"), &[]).await;
+        assert_eq!(status, 101);
+        let hello = first_frame(&mut socket).await;
+        assert_eq!(hello["ev"], "hello");
+        assert_eq!(hello["device"], "Pixel 8");
+        assert_eq!(hello["proto"], PROTO);
+        assert_eq!(hello["view_only"], true, "this device may look only, whatever the companion's mode");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = &s.ctl.devices.snapshot()[0];
+        assert_eq!((now.online, now.via), (true, "lan"));
+
+        // Removed on the computer: cut off, and the token is of no use.
+        s.ctl.run(crate::control::Command::Revoke(now.id.clone()));
+        assert!(closes(&mut socket).await);
+        assert_eq!(s.ws_status(&format!("/ws?dt={token}"), &[]).await, 401);
+    }
+
+    #[tokio::test]
+    async fn the_code_alone_lets_no_app_in() {
+        let s = server().await;
+        let wrong = |res: (u16, serde_json::Value)| assert_eq!((res.0, res.1["error"].as_str()), (403, Some("invalid_or_expired")));
+        let told = |r: reqwest::Response| async move { (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap()) };
+        // No window: the same answer as a wrong code.
+        wrong(told(s.ask("K7Q2-9XMF").send().await.unwrap()).await);
+        s.open_pairing();
+        let code = s.app_code();
+        wrong(told(s.ask("AAAA-AAAA").send().await.unwrap()).await);
+        // The digits of the page are not the app's code.
+        wrong(told(s.ask(&s.ctl.pairing.status(crate::devices::now()).unwrap().code).send().await.unwrap()).await);
+        // Something to make the digits from is required.
+        for body in [format!(r#"{{"code":"{code}","deviceName":"x"}}"#), format!(r#"{{"code":"{code}","nonce":"short"}}"#), "not json".into()] {
+            let res = s.http.post(format!("{}/pair", s.base)).body(body).send().await.unwrap();
+            assert_eq!(res.status(), 400);
+        }
+        // A person says no.
+        let (status, body) = s.ask_and_answer(&code, false, Access::Full).await;
+        assert_eq!((status, body["error"].as_str()), (403, Some("declined")));
+        // The window closes while the app waits.
+        let asking = tokio::spawn(s.ask(&code).send());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        // One at a time.
+        let second = told(s.ask(&code).send().await.unwrap()).await;
+        assert_eq!((second.0, second.1["error"].as_str()), (429, Some("busy")));
+        s.ctl.close_pairing();
+        let first = told(asking.await.unwrap().unwrap()).await;
+        assert_eq!((first.0, first.1["error"].as_str()), (409, Some("cancelled")));
+        assert!(s.ctl.devices.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_app_that_stops_waiting_frees_the_place_for_the_next() {
+        let s = server().await;
+        s.open_pairing();
+        let code = s.app_code();
+        let body = format!(r#"{{"code":"{code}",{APP}}}"#);
+        // As the app does it: one request on a connection of its own, which
+        // it closes when the person on the phone presses Cancel.
+        let mut waiting = tokio::net::TcpStream::connect(&s.host).await.unwrap();
+        let req = format!("POST /pair HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", s.host, body.len());
+        waiting.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let busy = s.ask(&code).send().await.unwrap();
+        assert_eq!(busy.status(), 429);
+        drop(waiting);
+        // Nobody is asking any more, so the next app is not told "busy".
+        let mut status = 429;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let asking = tokio::spawn(s.ask(&code).send());
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            s.ctl.run(crate::control::Command::Decide { pid: None, approve: false, access: Access::View });
+            status = asking.await.unwrap().unwrap().status().as_u16();
+            if status != 429 {
+                break;
+            }
+        }
+        assert_eq!(status, 403, "the place of an app that left was not freed");
+    }
+
+    #[tokio::test]
+    async fn a_token_is_no_cookie_and_a_cookie_is_no_token() {
+        let s = server().await;
+        let cookie = s.pair("iPhone").await;
+        let secret = cookie.split_once('=').unwrap().1.to_string();
+        let (_, body) = s.ask_and_answer(&s.app_code(), true, Access::Full).await;
+        let token = body["token"].as_str().unwrap().to_string();
+        let (origin, via) = (s.origin(), ("X-Forwarded-Proto", "https"));
+        // Each gets in its own way.
+        assert_eq!(s.ws_status("/ws", &[via, ("Origin", &origin), ("Cookie", &cookie)]).await, 101);
+        assert_eq!(s.ws_status(&format!("/ws?dt={token}"), &[]).await, 101);
+        // The browser device's secret, sent as a token over the plain network.
+        assert_eq!(s.ws_status(&format!("/ws?dt={secret}"), &[]).await, 401);
+        assert_eq!(s.ws_status(&format!("/ws?dt={secret}"), &[via, ("Origin", &origin)]).await, 401);
+        // The app's token, put into a cookie on the HTTPS address.
+        let as_cookie = format!("{COOKIE}={token}");
+        assert_eq!(s.ws_status("/ws", &[via, ("Origin", &origin), ("Cookie", &as_cookie)]).await, 401);
+        let res = s.proxied(reqwest::Method::GET, "/api/session").header("cookie", &as_cookie).send().await.unwrap();
+        assert_eq!(res.status(), 401);
+        for junk in ["", "nope", "0000000000000000.x", &token[..token.len() - 1]] {
+            assert_eq!(s.ws_status(&format!("/ws?dt={junk}"), &[]).await, 401, "{junk:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_device_may_do_is_its_own_and_changing_it_brings_it_back_in_the_new_mode() {
+        let owned = server().await;
+        // A shared borrow, so that the two closures below can be called more than once.
+        let s = &owned;
+        let phone = s.pair("iPhone").await;
+        let tablet = s.pair("iPad").await;
+        let (origin, via) = (s.origin(), ("X-Forwarded-Proto", "https"));
+        let page_mode = |cookie: String| async move {
+            let page = s.proxied(reqwest::Method::GET, "/").header("cookie", cookie).send().await.unwrap().text().await.unwrap();
+            page.contains("const VIEW_ONLY = true;")
+        };
+        let session_mode = |cookie: String| async move {
+            let res = s.proxied(reqwest::Method::GET, "/api/session").header("cookie", cookie).send().await.unwrap();
+            res.json::<serde_json::Value>().await.unwrap()["view_only"].clone()
+        };
+        assert!(!page_mode(phone.clone()).await);
+        let (_, mut phone_socket) = s.ws("/ws", &[via, ("Origin", &origin), ("Cookie", &phone)]).await;
+        let (_, mut tablet_socket) = s.ws("/ws", &[via, ("Origin", &origin), ("Cookie", &tablet)]).await;
+        assert_eq!(first_frame(&mut phone_socket).await["view_only"], false);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(s.ctl.devices.snapshot()[0].via, "https");
+
+        let phone_id = s.ctl.devices.snapshot().iter().find(|d| d.name == "iPhone").unwrap().id.clone();
+        s.ctl.run(crate::control::Command::Access { id: phone_id.clone(), access: Access::View });
+        // Its connection is closed, so that it comes back and is told. The other one stays.
+        assert!(closes(&mut phone_socket).await);
+        assert!(!closes(&mut tablet_socket).await);
+        let (status, mut again) = s.ws("/ws", &[via, ("Origin", &origin), ("Cookie", &phone)]).await;
+        assert_eq!(status, 101, "it is still paired");
+        assert_eq!(first_frame(&mut again).await["view_only"], true);
+        assert_eq!(session_mode(phone.clone()).await, true);
+        assert!(page_mode(phone.clone()).await, "the page it loads is the one without keys");
+        // Only this device: the other one, and a visitor without a cookie, are as before.
+        assert_eq!(session_mode(tablet.clone()).await, false);
+        assert!(!page_mode(tablet.clone()).await);
+        assert!(!s.http.get(format!("{}/", s.base)).send().await.unwrap().text().await.unwrap().contains("const VIEW_ONLY = true;"));
+        // The same again changes nothing and closes nothing.
+        s.ctl.run(crate::control::Command::Access { id: phone_id, access: Access::View });
+        assert!(!closes(&mut again).await);
+    }
+
+    #[tokio::test]
+    async fn an_app_that_asks_whether_we_are_there_is_answered() {
+        let s = server().await;
+        let (_, mut socket) = s.ws(&format!("/ws?token={TOKEN}"), &[]).await;
+        assert_eq!(first_frame(&mut socket).await["ev"], "hello");
+        say(&mut socket, json!({ "op": "ping" })).await;
+        assert_eq!(first_frame(&mut socket).await, json!({ "ev": "pong" }));
+    }
+
+    impl Server {
+        /// Pair an app that may do this much, and return its token.
+        async fn app(&self, access: Access) -> String {
+            self.open_pairing();
+            let (status, body) = self.ask_and_answer(&self.app_code(), true, access).await;
+            assert_eq!(status, 200, "{body}");
+            body["token"].as_str().unwrap().to_string()
+        }
+
+        /// An open connection, past its `hello`.
+        async fn connected(&self, path: &str, extra: &[(&str, &str)]) -> tokio::net::TcpStream {
+            let (status, mut socket) = self.ws(path, extra).await;
+            assert_eq!(status, 101, "{path}");
+            assert_eq!(first_frame(&mut socket).await["ev"], "hello");
+            socket
+        }
+    }
+
+    #[tokio::test]
+    async fn playdown_is_told_that_apps_may_ask_and_whether_anyone_may_write() {
+        for view_only in [false, true] {
+            let (_s, mut playdown) = server_and_playdown(view_only).await;
+            let hello = playdown.next("hello").await;
+            assert_eq!(hello["caps"], json!(["claude-ui", "rpc"]));
+            assert_eq!(hello["view_only"], view_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_app_asks_playdown_is_answered_to_it_alone() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut full = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let mut looks = s.connected(&format!("/ws?dt={}", s.app(Access::View).await), &[]).await;
+
+        // Whose it is and what it may do is ours to say, never the device's.
+        say(&mut full, json!({ "op": "rpc", "rid": 7, "cmd": "read_file", "args": { "path": "/p/a.txt" }, "cid": 999, "ro": true })).await;
+        let asked = playdown.next("rpc").await;
+        assert_eq!((&asked["rid"], &asked["cmd"], &asked["args"]["path"]), (&json!(7), &json!("read_file"), &json!("/p/a.txt")));
+        assert_eq!(asked["ro"], false, "it may do everything");
+        let full_id = asked["cid"].as_u64().unwrap();
+        assert_ne!(full_id, 999);
+
+        say(&mut looks, json!({ "op": "rpc", "rid": 8, "cmd": "read_file", "args": { "path": "/p/a.txt" }, "ro": false })).await;
+        let asked = playdown.next("rpc").await;
+        assert_eq!(asked["ro"], true, "it may look only, whatever it says");
+        let looks_id = asked["cid"].as_u64().unwrap();
+        assert_ne!(looks_id, full_id);
+
+        // The answer goes to the one that asked.
+        let answer = json!({ "cid": full_id, "ev": "rpc_result", "ok": true, "result": "hello", "rid": 7 });
+        playdown.say(answer.clone()).await;
+        assert_eq!(first_frame(&mut full).await, answer);
+        assert_eq!(frame_soon(&mut looks).await, None);
+        // So does a change in the folder it watches, also when the keys come in another order.
+        playdown.say(json!({ "ev": "fs_change", "paths": ["/p/a.txt"], "cid": looks_id })).await;
+        assert_eq!(first_frame(&mut looks).await["paths"], json!(["/p/a.txt"]));
+        assert_eq!(frame_soon(&mut full).await, None);
+        // An answer that names nobody, or somebody who is not there, reaches nobody.
+        playdown.say(json!({ "ev": "rpc_result", "ok": true, "result": "x", "rid": 7 })).await;
+        playdown.say(json!({ "cid": 424242, "ev": "rpc_result", "ok": true, "result": "x", "rid": 7 })).await;
+        assert_eq!(frame_soon(&mut full).await, None);
+        assert_eq!(frame_soon(&mut looks).await, None);
+
+        // Refused here, without a word to Playdown: a write from a device
+        // that looks only, and a command that is not on the list.
+        say(&mut looks, json!({ "op": "rpc", "rid": 9, "cmd": "write_file", "args": { "path": "/p/a.txt", "contents": "x" } })).await;
+        assert_eq!(first_frame(&mut looks).await, json!({ "ev": "rpc_result", "rid": 9, "ok": false, "error": "this device is view-only" }));
+        say(&mut full, json!({ "op": "rpc", "rid": 10, "cmd": "term_open", "args": {} })).await;
+        assert_eq!(first_frame(&mut full).await, json!({ "ev": "rpc_result", "rid": 10, "ok": false, "error": "not available remotely" }));
+        // The one that may write, may.
+        say(&mut full, json!({ "op": "rpc", "rid": 11, "cmd": "write_file", "args": { "path": "/p/a.txt", "contents": "x" } })).await;
+        let next = playdown.line().await;
+        assert_eq!((&next["op"], &next["rid"], &next["ro"]), (&json!("rpc"), &json!(11), &json!(false)), "the two refused ones never arrived");
+
+        // It leaves: Playdown is told, so the folder it watched is let go.
+        drop(full);
+        assert_eq!(playdown.next("client_gone").await["cid"], full_id);
+    }
+
+    #[tokio::test]
+    async fn a_browser_cannot_ask_playdown_for_files() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let cookie = s.pair("iPhone").await;
+        let origin = s.origin();
+        let mut link = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        let mut paired = s.connected("/ws", &[("X-Forwarded-Proto", "https"), ("Origin", &origin), ("Cookie", &cookie)]).await;
+        for socket in [&mut link, &mut paired] {
+            say(socket, json!({ "op": "rpc", "rid": 1, "cmd": "read_file", "args": { "path": "/etc/hosts" } })).await;
+            let no = json!({ "ev": "rpc_result", "rid": 1, "ok": false, "error": "not available on this connection" });
+            assert_eq!(first_frame(socket).await, no);
+        }
+        // Nothing of it reached Playdown: the next thing it hears is this.
+        say(&mut link, json!({ "op": "sessions" })).await;
+        loop {
+            let line = playdown.line().await;
+            assert_ne!(line["op"], "rpc");
+            if line["op"] == "sessions" {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_playdown_an_app_is_told_so_at_once() {
+        let s = server().await;
+        let mut app = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        say(&mut app, json!({ "op": "rpc", "rid": 3, "cmd": "read_file", "args": { "path": "/p/a.txt" } })).await;
+        assert_eq!(first_frame(&mut app).await, json!({ "ev": "rpc_result", "rid": 3, "ok": false, "error": "Playdown is not running" }));
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_shown_only_to_those_who_opened_it() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut one = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        let mut other = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        say(&mut one, json!({ "op": "attach", "id": "t1" })).await;
+        assert_eq!(playdown.next("attach").await["id"], "t1");
+
+        let replay = json!({ "data": "aGk=", "ev": "scrollback", "id": "t1" });
+        let output = json!({ "data": "aGk=", "ev": "output", "id": "t1" });
+        playdown.say(replay.clone()).await;
+        playdown.say(output.clone()).await;
+        // A terminal nobody here opened.
+        playdown.say(json!({ "data": "aGk=", "ev": "output", "id": "t2" })).await;
+        assert_eq!(first_frame(&mut one).await, replay);
+        assert_eq!(first_frame(&mut one).await, output);
+        assert_eq!(frame_soon(&mut one).await, None);
+        assert_eq!(frame_soon(&mut other).await, None);
+
+        // What is for everyone still reaches everyone, and a newcomer gets
+        // the latest of both lists right after its hello.
+        let sessions = json!({ "ev": "sessions", "sessions": [{ "id": "t1", "label": "zsh", "status": "idle" }] });
+        let windows = json!({ "ev": "workspaces", "workspaces": [{ "ws": "main", "root": "/p", "name": "p", "open": true }] });
+        playdown.say(sessions.clone()).await;
+        playdown.say(windows.clone()).await;
+        for socket in [&mut one, &mut other] {
+            assert_eq!(first_frame(socket).await, sessions);
+            assert_eq!(first_frame(socket).await, windows);
+        }
+        let mut late = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        assert_eq!(first_frame(&mut late).await, sessions);
+        assert_eq!(first_frame(&mut late).await, windows);
+    }
+
+    #[tokio::test]
+    async fn naming_a_tab_is_for_those_who_may_type() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut looks = s.connected(&format!("/ws?dt={}", s.app(Access::View).await), &[]).await;
+        let mut full = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        say(&mut looks, json!({ "op": "rename", "id": "t1", "name": "not mine to name" })).await;
+        say(&mut looks, json!({ "op": "sessions" })).await;
+        say(&mut full, json!({ "op": "rename", "id": "t1", "name": "build" })).await;
+        let mut names = Vec::new();
+        loop {
+            let line = playdown.line().await;
+            if line["op"] == "rename" {
+                names.push(line["name"].as_str().unwrap().to_string());
+                break;
+            }
+        }
+        assert_eq!(names, ["build"]);
+    }
+
+    #[tokio::test]
+    async fn an_app_can_ask_whether_it_is_still_paired() {
+        let s = server().await;
+        let token = s.app(Access::View).await;
+        let cookie = s.pair("iPhone").await;
+        let status = |query: String| {
+            let request = s.http.get(format!("{}/auth?{query}", s.base)).send();
+            async move { request.await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(format!("dt={token}")).await, 204);
+        assert_eq!(status("dt=0000".into()).await, 401);
+        assert_eq!(status("dt=".into()).await, 401);
+        // A browser's secret is no app token, here as on the socket.
+        let secret = cookie.split('=').nth(1).unwrap();
+        assert_eq!(status(format!("dt={secret}")).await, 401);
+        // A wrong `dt` is not made good by the link's token beside it.
+        assert_eq!(status(format!("dt=0000&token={TOKEN}")).await, 401);
+        assert_eq!(status(format!("token={TOKEN}")).await, 204);
+        let id = s.ctl.devices.snapshot().iter().find(|d| d.kind == Kind::App).unwrap().id.clone();
+        s.ctl.run(crate::control::Command::Revoke(id));
+        assert_eq!(status(format!("dt={token}")).await, 401);
+    }
+
+    #[test]
+    fn a_silent_connection_is_let_go_after_three_missed_questions() {
+        let t0 = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        assert!(!idle_expired(t0, t0 + secs(44)));
+        assert!(idle_expired(t0, t0 + secs(46)));
+        // A clock that steps back does not close anything.
+        assert!(!idle_expired(t0 + secs(5), t0));
+        // The page asks every 10 seconds and an app every 15: three fit.
+        assert!(IDLE_LIMIT >= secs(45) && IDLE_CHECK < IDLE_LIMIT);
+    }
+
+    #[test]
+    fn only_listed_commands_pass_and_writing_needs_a_device_that_may() {
+        assert_eq!(rpc_refusal("read_file", 100, true), None);
+        assert_eq!(rpc_refusal("write_file", 100, false), None);
+        assert_eq!(rpc_refusal("write_file", 100, true), Some("this device is view-only"));
+        assert_eq!(rpc_refusal("workspace_open", 100, true), Some("this device is view-only"));
+        assert_eq!(rpc_refusal("term_open", 100, false), Some("not available remotely"));
+        assert_eq!(rpc_refusal("", 100, false), Some("not available remotely"));
+        assert_eq!(rpc_refusal("read_file", MAX_RPC + 1, false), Some("request too large"));
+        assert!(RPC_READ.iter().all(|c| !RPC_WRITE.contains(c)), "nothing is both");
+    }
+
+    #[test]
+    fn terminal_lines_are_told_apart_whatever_the_order_of_their_keys() {
+        let sorted = r#"{"data":"aGk=","ev":"output","id":"t1"}"#;
+        let other = r#"{"ev":"scrollback","id":"t2","data":"aGk="}"#;
+        assert!(is_terminal_data(sorted) && is_terminal_data(other));
+        assert_eq!((term_id(sorted), term_id(other)), (Some("t1"), Some("t2")));
+        assert!(!is_terminal_data(r#"{"ev":"sessions","sessions":[{"id":"t1"}]}"#));
+        assert!(!is_terminal_data(r#"{"ev":"workspaces","workspaces":[]}"#));
+        // Words in a chat cannot pass for one: a quote inside a text is escaped.
+        assert!(!is_terminal_data(r#"{"ev":"ui","id":"c1","turns":[{"u":"\"ev\":\"output\""}]}"#));
+    }
+
+    #[test]
+    fn only_tailscale_and_its_https_address_count_as_encrypted() {
+        let none = headers(&[]);
+        let https = headers(&[("x-forwarded-proto", "https")]);
+        let from = |addr: &str| addr.parse::<SocketAddr>().unwrap();
+        assert_eq!(way_in(&from("127.0.0.1:50000"), &https), "https");
+        // The header from the network is anyone's to send.
+        assert_eq!(way_in(&from("192.168.1.20:50000"), &https), "lan");
+        assert_eq!(way_in(&from("192.168.1.20:50000"), &none), "lan");
+        assert_eq!(way_in(&from("10.0.0.7:50000"), &none), "lan");
+        assert_eq!(way_in(&from("127.0.0.1:50000"), &none), "lan");
+        assert_eq!(way_in(&from("[::1]:50000"), &none), "lan");
+        assert_eq!(way_in(&from("100.128.0.1:50000"), &none), "lan", "just outside Tailscale's range");
+        // A peer in Tailscale's range counts only when this computer is on a tailnet.
+        let expect = if crate::tailscale_ips().is_empty() { "lan" } else { "tailscale" };
+        assert_eq!(way_in(&from("100.90.1.2:50000"), &none), expect);
+        assert_eq!(way_in(&from("[::ffff:100.90.1.2]:50000"), &none), expect);
     }
 
     /// Width, height and colour type from the first chunk of a PNG.

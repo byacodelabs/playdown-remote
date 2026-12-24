@@ -28,6 +28,69 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// How a device gets in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The page, in a browser or on the home screen: a cookie that the
+    /// browser sends, on the HTTPS address only.
+    Browser,
+    /// An app: a token it keeps and sends itself, on any address.
+    App,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Browser => "browser",
+            Kind::App => "app",
+        }
+    }
+}
+
+/// What a device may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Full,
+    /// Look, but change nothing: no typing, no answers, no new sessions.
+    View,
+}
+
+impl Access {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Full => "full",
+            Access::View => "view",
+        }
+    }
+
+    /// As someone chose it. Anything that is not plainly "full" is the lesser.
+    pub fn chosen(word: &str) -> Access {
+        if word == "full" {
+            Access::Full
+        } else {
+            Access::View
+        }
+    }
+}
+
+const PLATFORM_MAX: usize = 32;
+
+/// What a device says it runs on ("Android 14"), as it is stored and shown.
+pub fn clean_platform(raw: &str) -> String {
+    let plain: String = raw.chars().filter(|c| !c.is_control()).collect();
+    plain.trim().chars().take(PLATFORM_MAX).collect::<String>().trim_end().to_string()
+}
+
+/// How a connection reached us, as it is stored and shown.
+fn clean_via(raw: &str) -> &'static str {
+    match raw {
+        "https" => "https",
+        "tailscale" => "tailscale",
+        "lan" => "lan",
+        _ => "",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Device {
     id: String,
@@ -36,6 +99,11 @@ struct Device {
     key: String,
     created: u64,
     seen: u64,
+    kind: Kind,
+    access: Access,
+    platform: String,
+    /// How it last came in: "https" | "tailscale" | "lan", or "" (not yet).
+    via: &'static str,
 }
 
 /// What others may know about a device: everything but its key.
@@ -46,11 +114,25 @@ pub struct DeviceInfo {
     pub created: u64,
     pub seen: u64,
     pub online: bool,
+    pub kind: Kind,
+    pub access: Access,
+    pub platform: String,
+    pub via: &'static str,
 }
 
 impl DeviceInfo {
     pub fn to_json(&self) -> Value {
-        json!({ "id": self.id, "name": self.name, "created": self.created, "seen": self.seen, "online": self.online })
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "created": self.created,
+            "seen": self.seen,
+            "online": self.online,
+            "kind": self.kind.as_str(),
+            "access": self.access.as_str(),
+            "platform": self.platform,
+            "via": self.via,
+        })
     }
 }
 
@@ -143,6 +225,13 @@ fn parse(text: &str, now: u64) -> Option<Vec<Device>> {
             key: key.to_string(),
             created: d["created"].as_u64().unwrap_or(seen),
             seen,
+            kind: if d["kind"].as_str() == Some("app") { Kind::App } else { Kind::Browser },
+            // Not there at all: a browser device from before access was kept
+            // per device, and those could do everything. A word we do not
+            // know is never read as "full".
+            access: d["access"].as_str().map_or(Access::Full, Access::chosen),
+            platform: clean_platform(d["platform"].as_str().unwrap_or("")),
+            via: clean_via(d["via"].as_str().unwrap_or("")),
         });
         if list.len() == MAX_DEVICES {
             break;
@@ -154,7 +243,19 @@ fn parse(text: &str, now: u64) -> Option<Vec<Device>> {
 fn render(list: &[Device]) -> String {
     let devices: Vec<Value> = list
         .iter()
-        .map(|d| json!({ "id": d.id, "name": d.name, "key": d.key, "created": d.created, "seen": d.seen }))
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "key": d.key,
+                "created": d.created,
+                "seen": d.seen,
+                "kind": d.kind.as_str(),
+                "access": d.access.as_str(),
+                "platform": d.platform,
+                "via": d.via,
+            })
+        })
         .collect();
     let mut text = serde_json::to_string_pretty(&json!({ "v": 1, "devices": devices })).unwrap_or_default();
     text.push('\n');
@@ -358,12 +459,25 @@ impl Devices {
             created: d.created,
             seen: d.seen,
             online: inner.live.get(&d.id).copied().unwrap_or(0) > 0,
+            kind: d.kind,
+            access: d.access,
+            platform: d.platform.clone(),
+            via: d.via,
         }
     }
 
-    /// Pair a new device. Returns it and the value for its cookie, which
-    /// holds the secret: it is given out here once and never stored.
+    /// Pair a new browser device. Returns it and the value for its cookie,
+    /// which holds the secret: it is given out here once and never stored.
     pub fn add(&self, name: &str) -> Result<(DeviceInfo, String), Full> {
+        self.add_device(name, Kind::Browser, Access::Full, "")
+    }
+
+    /// Pair a new app. Returns it and its token, given out here once.
+    pub fn add_app(&self, name: &str, platform: &str, access: Access) -> Result<(DeviceInfo, String), Full> {
+        self.add_device(name, Kind::App, access, platform)
+    }
+
+    fn add_device(&self, name: &str, kind: Kind, access: Access, platform: &str) -> Result<(DeviceInfo, String), Full> {
         let mut inner = self.inner.lock().unwrap();
         self.refresh(&mut inner);
         if inner.list.len() >= MAX_DEVICES {
@@ -376,8 +490,17 @@ impl Devices {
         let id: String = id_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_bytes);
         let at = now();
-        let device =
-            Device { id: id.clone(), name: clean_name(name), key: sha256_hex(secret.as_bytes()), created: at, seen: at };
+        let device = Device {
+            id: id.clone(),
+            name: clean_name(name),
+            key: sha256_hex(secret.as_bytes()),
+            created: at,
+            seen: at,
+            kind,
+            access,
+            platform: clean_platform(platform),
+            via: "",
+        };
         let info = Self::info(&inner, &device);
         inner.list.push(device);
         self.save(&mut inner);
@@ -385,7 +508,9 @@ impl Devices {
         Ok((info, format!("{id}.{secret}")))
     }
 
-    /// The device a cookie value belongs to, if its secret is the right one.
+    /// The device a cookie value or a token belongs to, if its secret is the
+    /// right one. Which of the two it may be is the caller's to check
+    /// (`kind`): a browser device gets in by cookie only, an app by token only.
     pub fn verify(&self, cookie: &str) -> Option<DeviceInfo> {
         let (id, secret) = cookie.split_once('.')?;
         if !is_hex(id, 16) || secret.is_empty() || secret.len() > 128 {
@@ -411,7 +536,22 @@ impl Devices {
         true
     }
 
-    /// Remove a device: its cookie stops working and its connections close.
+    /// Change what a device may do. Its connections close, and come back by
+    /// themselves in the new mode. `false`: no such device.
+    pub fn set_access(&self, id: &str, access: Access) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        self.refresh(&mut inner);
+        let Some(device) = inner.list.iter_mut().find(|d| d.id == id) else { return false };
+        if device.access != access {
+            device.access = access;
+            self.save(&mut inner);
+            let _ = self.removed.send(id.to_string());
+            self.changed.notify_one();
+        }
+        true
+    }
+
+    /// Remove a device: its cookie or token stops working and its connections close.
     pub fn revoke(&self, id: &str) -> Option<DeviceInfo> {
         let mut inner = self.inner.lock().unwrap();
         self.refresh(&mut inner);
@@ -458,12 +598,14 @@ impl Devices {
         self.refresh_at(&mut inner, at);
     }
 
-    /// Ids of devices as they are removed. Subscribe before `connect`, so a
-    /// removal in between is not missed.
+    /// Ids of devices whose connections have to close: removed, or allowed
+    /// something else from now on. Subscribe before `connect`, so one in
+    /// between is not missed.
     pub fn removals(&self) -> broadcast::Receiver<String> {
         self.removed.subscribe()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, id: &str) -> bool {
         self.inner.lock().unwrap().list.iter().any(|d| d.id == id)
     }
@@ -474,10 +616,17 @@ impl Devices {
     }
 
     /// A connection of this device opened. `None`: it was removed meanwhile.
+    #[cfg(test)]
     pub fn connect(self: &Arc<Self>, id: &str) -> Option<Online> {
+        self.connect_via(id, "")
+    }
+
+    /// The same, and how the connection reached us ("https" | "tailscale" | "lan").
+    pub fn connect_via(self: &Arc<Self>, id: &str, via: &str) -> Option<Online> {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.list.iter().any(|d| d.id == id) {
-            return None;
+        let device = inner.list.iter_mut().find(|d| d.id == id)?;
+        if !clean_via(via).is_empty() {
+            device.via = clean_via(via);
         }
         *inner.live.entry(id.to_string()).or_insert(0) += 1;
         self.touch(&mut inner, id);

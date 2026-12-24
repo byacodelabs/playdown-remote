@@ -58,6 +58,39 @@ fn addresses(port: u16, token: &str) -> Vec<(String, String)> {
     urls
 }
 
+/// Where an app finds this computer, as (`ip:port`, "tailscale" | "lan").
+/// Tailscale first: it works away from home too, and an app tries them in
+/// this order.
+pub(crate) fn app_addrs(port: u16) -> Vec<(String, &'static str)> {
+    let mut addrs: Vec<(String, &'static str)> =
+        tailscale_ips().into_iter().map(|ip| (format!("{ip}:{port}"), "tailscale")).collect();
+    if let Ok(ip) = local_ip_address::local_ip() {
+        let addr = format!("{ip}:{port}");
+        if ip.is_ipv4() && !addrs.iter().any(|(known, _)| *known == addr) {
+            addrs.push((addr, "lan"));
+        }
+    }
+    addrs.truncate(6);
+    addrs
+}
+
+/// This computer's name, as an app lists it: the host name without its
+/// domain ("zicos-mac" for "zicos-mac.local").
+pub(crate) fn computer_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is ours and its length is passed along; the name is
+    // cut off (and may then lack its final zero) when it does not fit.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let full = if ok { String::from_utf8_lossy(&buf[..end]).into_owned() } else { String::new() };
+    let short = devices::clean_name(full.split('.').next().unwrap_or(""));
+    if short == "Device" {
+        "Computer".to_string()
+    } else {
+        short
+    }
+}
+
 /// This machine's Tailscale IPv4 addresses (100.x.y.z), if any.
 pub(crate) fn tailscale_ips() -> Vec<std::net::IpAddr> {
     local_ip_address::list_afinet_netifas()
@@ -221,7 +254,7 @@ async fn main() {
     // a full page of output that looks like a successful start.
     let listener = web::bind(port).await;
 
-    let hub = bridge::start(socket_path.clone());
+    let hub = bridge::start(socket_path.clone(), view_only);
 
     if let Some(token) = tg_token.filter(|t| !t.is_empty()) {
         telegram::start(
@@ -241,6 +274,7 @@ async fn main() {
         json_mode,
         typed,
         token.clone(),
+        port,
         devices::Devices::load(devices_path),
         https_at_start.clone(),
     );
@@ -256,7 +290,10 @@ async fn main() {
             "view_only": view_only,
             "urls": urls_json(&urls),
             // What this version can do, so a supervisor knows what to offer.
-            "features": ["https", "pairing"],
+            // "pairing": the page, by code and cookie on the HTTPS address.
+            // "apps": an app, by token, after a person said yes; and what a
+            // device may do is kept per device.
+            "features": ["https", "pairing", "apps"],
             "https": https_at_start.to_json(),
         });
         println!("{info}");
