@@ -5,13 +5,15 @@
 //! event per line from our stdout. At a terminal the same things are typed as
 //! words and answered as text.
 
-use crate::devices::{self, DeviceInfo, Devices};
+use crate::devices::{self, Access, DeviceInfo, Devices, Kind};
 use crate::https;
 use crate::pairing::{self, Check, Pairing};
 use serde_json::{json, Value};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -21,6 +23,11 @@ pub enum Command {
     Pair(bool),
     Revoke(String),
     Rename { id: String, name: String },
+    /// What a device may do from now on.
+    Access { id: String, access: Access },
+    /// The answer to an app that asks to be let in. `pid` says which request;
+    /// at a terminal there is none to type, and it is the one that waits.
+    Decide { pid: Option<u64>, approve: bool, access: Access },
     // Typed at a terminal only:
     List,
     RevokeNth(usize),
@@ -39,6 +46,13 @@ pub fn parse_json(line: &str) -> Option<Command> {
         "pair" => Some(Command::Pair(v["open"].as_bool()?)),
         "revoke" => Some(Command::Revoke(id()?)),
         "rename" => Some(Command::Rename { id: id()?, name: v["name"].as_str()?.to_string() }),
+        "access" => Some(Command::Access { id: id()?, access: Access::chosen(v["access"].as_str()?) }),
+        // Without a plain "full" a device that is let in may only look.
+        "decide" => Some(Command::Decide {
+            pid: Some(v["pid"].as_u64()?),
+            approve: v["approve"].as_bool()?,
+            access: Access::chosen(v["access"].as_str().unwrap_or("")),
+        }),
         _ => None,
     }
 }
@@ -47,6 +61,15 @@ pub fn parse_json(line: &str) -> Option<Command> {
 pub fn parse_typed(line: &str) -> Option<Command> {
     let mut words = line.split_whitespace();
     let command = match words.next()?.to_ascii_lowercase().as_str() {
+        "approve" => {
+            let access = match words.next().map(str::to_ascii_lowercase).as_deref() {
+                None => Access::Full,
+                Some("view") => Access::View,
+                Some(_) => return None,
+            };
+            Command::Decide { pid: None, approve: true, access }
+        }
+        "deny" => Command::Decide { pid: None, approve: false, access: Access::View },
         "pair" => Command::Pair(true),
         "done" => Command::Pair(false),
         "devices" => Command::List,
@@ -63,21 +86,83 @@ fn pair_url(base: &str, code: &str) -> String {
     format!("{base}#pair={code}")
 }
 
-fn pairing_open_event(open: &pairing::Open, base: &str) -> Value {
-    let url = pair_url(base, &open.code);
-    json!({
-        "event": "pairing",
-        "open": true,
-        "code": open.code,
-        "expires": open.expires,
-        "qr": crate::qr_art(&url),
-        "url": url,
-    })
+/// `text` as one value of a link's query: everything but letters, digits and
+/// `-._~` is written as `%XX`.
+fn percent(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
-/// `reason`: "closed" | "expired" | "locked" | "no_https".
+/// What an app needs to find this computer and ask to be let in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invite {
+    /// `ip:port` and "tailscale" | "lan", the Tailscale ones first: an app
+    /// tries them in this order.
+    pub addrs: Vec<(String, &'static str)>,
+    /// This computer's name, for the app's list of computers.
+    pub name: String,
+}
+
+impl Invite {
+    /// The link the QR for an app holds:
+    /// `playdown://pair?c=K7Q2-9XMF&a=100.88.14.7%3A7423&a=192.168.1.20%3A7423&n=My%20Mac`.
+    fn link(&self, code: &str) -> String {
+        let addrs: String = self.addrs.iter().map(|(addr, _)| format!("&a={}", percent(addr))).collect();
+        format!("playdown://pair?c={}{addrs}&n={}", percent(code), percent(&self.name))
+    }
+}
+
+/// `base`: the HTTPS address, when there is one. The six digits and their
+/// link are for the page and of no use without it, so they are left out then.
+fn pairing_open_event(open: &pairing::Open, base: Option<&str>, invite: &Invite) -> Value {
+    let link = invite.link(&open.app_code);
+    let mut event = json!({
+        "event": "pairing",
+        "open": true,
+        "expires": open.expires,
+        "app": {
+            "code": open.app_code,
+            "qr": crate::qr_art(&link),
+            "link": link,
+            "addrs": invite.addrs.iter().map(|(addr, kind)| json!({ "addr": addr, "kind": kind })).collect::<Vec<_>>(),
+            "name": invite.name,
+        },
+    });
+    if let Some(base) = base {
+        let url = pair_url(base, &open.code);
+        event["code"] = json!(open.code);
+        event["qr"] = json!(crate::qr_art(&url));
+        event["url"] = json!(url);
+    }
+    event
+}
+
+/// `reason`: "closed" | "expired" | "locked".
 fn pairing_closed_event(reason: &str) -> Value {
     json!({ "event": "pairing", "open": false, "reason": reason })
+}
+
+/// How a request of an app ended: "approved" | "denied" | "timeout" |
+/// "cancelled" (the window closed) | "left" (the app stopped waiting) |
+/// "full" (no room in the list).
+fn request_end_event(pid: u64, end: &str) -> Value {
+    json!({ "event": "request", "pid": pid, "end": end })
+}
+
+/// `123456` as it is read out: `123 456`.
+fn spaced(digits: &str) -> String {
+    if digits.len() == 6 {
+        format!("{} {}", &digits[..3], &digits[3..])
+    } else {
+        digits.to_string()
+    }
 }
 
 /// `unsaved`: why the list is not in the file, when it is not. A supervisor
@@ -122,19 +207,75 @@ pub enum Paired {
     Full,
 }
 
+/// What the person on the computer said to an app that asked to be let in.
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    Approve(Access),
+    Deny,
+    /// Nobody said anything: the pairing window closed first.
+    Cancelled,
+}
+
+/// What an app that asks to be let in is told at once.
+pub enum Asked {
+    /// Not the code, or no window is open. One answer for both.
+    Refused,
+    /// Another app is waiting for its answer.
+    Busy,
+    /// No room in the list.
+    Full,
+    /// A person is being asked. `answer` resolves when they have decided.
+    Wait { pid: u64, answer: oneshot::Receiver<Decision> },
+}
+
+/// An app that waits for a person's answer.
+struct Pending {
+    pid: u64,
+    /// How it was announced, to say it again when a supervisor asks.
+    event: Value,
+    /// Taken when the answer is given. The request itself stays until its
+    /// app has been told.
+    answer: Option<oneshot::Sender<Decision>>,
+}
+
 pub struct Control {
     json: bool,
     /// Words can be typed to us.
     typed: bool,
     token: String,
+    /// The port we answer on, for the addresses an app is given.
+    port: u16,
     pub devices: Arc<Devices>,
     pub pairing: Pairing,
     https: Mutex<https::State>,
+    request: Mutex<Option<Pending>>,
+    next_pid: AtomicU64,
 }
 
 impl Control {
-    pub fn new(json: bool, typed: bool, token: String, devices: Arc<Devices>, https: https::State) -> Arc<Control> {
-        Arc::new(Control { json, typed, token, devices, pairing: Pairing::default(), https: Mutex::new(https) })
+    pub fn new(
+        json: bool,
+        typed: bool,
+        token: String,
+        port: u16,
+        devices: Arc<Devices>,
+        https: https::State,
+    ) -> Arc<Control> {
+        Arc::new(Control {
+            json,
+            typed,
+            token,
+            port,
+            devices,
+            pairing: Pairing::default(),
+            https: Mutex::new(https),
+            request: Mutex::new(None),
+            next_pid: AtomicU64::new(0),
+        })
+    }
+
+    fn invite(&self) -> Invite {
+        Invite { addrs: crate::app_addrs(self.port), name: crate::computer_name() }
     }
 
     /// Not println!: it panics when the pipe to a supervisor is gone.
@@ -157,6 +298,12 @@ impl Control {
     pub fn set_https(&self, state: https::State) {
         *self.https.lock().unwrap() = state.clone();
         self.announce_https(&state);
+        // An open window now has a link for the page, or lost it.
+        if self.json {
+            if let Some(open) = self.pairing.status(devices::now()) {
+                self.event(pairing_open_event(&open, self.https_url().as_deref(), &self.invite()));
+            }
+        }
     }
 
     fn announce_https(&self, state: &https::State) {
@@ -183,19 +330,12 @@ impl Control {
         }
     }
 
-    /// Open pairing mode and show the code. It closes by itself.
+    /// Open pairing mode and show the codes. It closes by itself.
     pub fn open_pairing(self: &Arc<Self>) {
-        // A code is of no use without the address it is typed at.
-        let Some(base) = self.https_url() else {
-            if self.json {
-                self.event(pairing_closed_event("no_https"));
-            } else {
-                self.say("  Pairing needs the HTTPS address: start with --https (if it failed, the reason is above).");
-            }
-            return;
-        };
+        // An app that was asking belonged to the window this one replaces.
+        self.cancel_request();
         let open = self.pairing.open(devices::now());
-        self.announce_open(&open, &base);
+        self.announce_open(&open);
         // Say so when it runs out. The clock on the wall decides, checked in
         // short steps: a timer alone stands still while the computer sleeps.
         let me = self.clone();
@@ -203,6 +343,7 @@ impl Control {
             loop {
                 let now = devices::now();
                 if me.pairing.expire(open.serial, now) {
+                    me.cancel_request();
                     return me.announce_closed("expired");
                 }
                 if me.pairing.is_over(open.serial) {
@@ -214,21 +355,34 @@ impl Control {
     }
 
     pub fn close_pairing(&self) {
+        self.cancel_request();
         // Said even when none was open: the supervisor asked, and gets its answer.
         self.pairing.close();
         self.announce_closed("closed");
     }
 
-    fn announce_open(&self, open: &pairing::Open, base: &str) {
+    fn announce_open(&self, open: &pairing::Open) {
+        let (base, invite) = (self.https_url(), self.invite());
         if self.json {
-            return self.event(pairing_open_event(open, base));
+            return self.event(pairing_open_event(open, base.as_deref(), &invite));
         }
-        let url = pair_url(base, &open.code);
-        self.say(&format!("\n  Pairing is open for {} minutes. Code: {}\n  {url}", pairing::OPEN_FOR / 60, open.code));
-        if let Some(art) = crate::qr_art(&url) {
+        self.say(&format!("\n  Pairing is open for {} minutes.", pairing::OPEN_FOR / 60));
+        match base {
+            Some(base) => {
+                let url = pair_url(&base, &open.code);
+                self.say(&format!("\n  ▼ IN A BROWSER  code {}\n  {url}", open.code));
+                if let Some(art) = crate::qr_art(&url) {
+                    self.say(&art);
+                }
+            }
+            None => self.say("\n  In a browser: needs the HTTPS address (start with --https)."),
+        }
+        let addrs: Vec<&str> = invite.addrs.iter().map(|(addr, _)| addr.as_str()).collect();
+        self.say(&format!("\n  ▼ IN THE PLAYDOWN APP  code {}  at {}", open.app_code, addrs.join(" or ")));
+        if let Some(art) = crate::qr_art(&invite.link(&open.app_code)) {
             self.say(&art);
         }
-        self.say("  Type done to close it.");
+        self.say("  An app is let in only after you say so here. Type done to close pairing.");
     }
 
     fn announce_closed(&self, reason: &str) {
@@ -252,7 +406,12 @@ impl Control {
             self.say("  No device is paired.");
         }
         for (n, d) in list.iter().enumerate() {
-            self.say(&format!("  {}. {}  ({})", n + 1, d.name, if d.online { "online" } else { "offline" }));
+            let mut facts = vec![if d.kind == Kind::App { "app" } else { "browser" }];
+            if d.access == Access::View {
+                facts.push("may look only");
+            }
+            facts.push(if d.online { "online" } else { "offline" });
+            self.say(&format!("  {}. {}  ({})", n + 1, d.name, facts.join(", ")));
         }
         if let Some(why) = unsaved {
             self.say(&unsaved_warning(&why));
@@ -265,6 +424,7 @@ impl Control {
             Check::Closed => Paired::Closed,
             Check::Wrong { left } => {
                 if left == 0 {
+                    self.cancel_request();
                     self.announce_closed("locked");
                 }
                 Paired::Wrong { left }
@@ -281,19 +441,138 @@ impl Control {
         }
     }
 
+    /// An app asks to be let in, with the code it read from the QR. `nonce`:
+    /// a number it picked, so that its digits to compare are its own. `via`:
+    /// how it reached us ("https" | "tailscale" | "lan").
+    pub fn ask(&self, code: &str, name: &str, platform: &str, nonce: &str, via: &str) -> Asked {
+        let now = devices::now();
+        let open = match self.pairing.check_app(code, now) {
+            Check::Ok => self.pairing.status(now),
+            Check::Wrong { left } => {
+                if left == 0 {
+                    self.cancel_request();
+                    self.announce_closed("locked");
+                }
+                None
+            }
+            Check::Closed => None,
+        };
+        let Some(open) = open else { return Asked::Refused };
+        // Before anyone is asked: a yes that cannot be kept is worse than a no.
+        if self.devices.snapshot().len() >= devices::MAX_DEVICES {
+            return Asked::Full;
+        }
+        let mut slot = self.request.lock().unwrap();
+        if slot.is_some() {
+            return Asked::Busy;
+        }
+        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, answer) = oneshot::channel();
+        let (name, platform) = (devices::clean_name(name), devices::clean_platform(platform));
+        let confirm = pairing::confirm_code(&open.app_code, nonce);
+        let encrypted = via != "lan";
+        let event = json!({
+            "event": "request",
+            "pid": pid,
+            "name": name,
+            "platform": platform,
+            "via": via,
+            "encrypted": encrypted,
+            "confirm": confirm,
+        });
+        *slot = Some(Pending { pid, event: event.clone(), answer: Some(tx) });
+        drop(slot);
+        if self.json {
+            self.event(event);
+        } else {
+            let on = if platform.is_empty() { String::new() } else { format!(" ({platform})") };
+            let how = match via {
+                "lan" => "over Wi-Fi, which is not encrypted: anyone on this network can read what it sends",
+                _ => "over Tailscale",
+            };
+            self.say(&format!(
+                "\n  \"{name}\"{on} asks to be let in, {how}.\n  \
+                 If it shows {}, type approve (or approve view, to let it look only). Otherwise type deny.",
+                spaced(&confirm)
+            ));
+        }
+        Asked::Wait { pid, answer }
+    }
+
+    /// The person's answer to the app that is asking.
+    fn decide(&self, pid: Option<u64>, approve: bool, access: Access) {
+        let mut slot = self.request.lock().unwrap();
+        let waiting = slot.as_mut().filter(|p| pid.is_none_or(|n| n == p.pid)).and_then(|p| p.answer.take());
+        drop(slot);
+        match waiting {
+            Some(answer) => {
+                let _ = answer.send(if approve { Decision::Approve(access) } else { Decision::Deny });
+            }
+            None if !self.json => self.say("  No app is asking to be let in."),
+            None => {}
+        }
+    }
+
+    /// The window an app was asking in is gone: it gets its answer now.
+    fn cancel_request(&self) {
+        let waiting = self.request.lock().unwrap().as_mut().and_then(|p| p.answer.take());
+        if let Some(answer) = waiting {
+            let _ = answer.send(Decision::Cancelled);
+        }
+    }
+
+    /// The app of request `pid` has its answer, or stopped waiting for one.
+    /// `end` as in the `request` event.
+    pub fn finish(&self, pid: u64, end: &str) {
+        let mut slot = self.request.lock().unwrap();
+        if slot.as_ref().is_none_or(|p| p.pid != pid) {
+            return;
+        }
+        *slot = None;
+        drop(slot);
+        if self.json {
+            return self.event(request_end_event(pid, end));
+        }
+        match end {
+            "approved" | "denied" => {}
+            "left" => self.say("  The app stopped waiting."),
+            "timeout" => self.say("  Nobody answered in time: the app was turned away."),
+            "full" => self.say(&format!("  The list is full ({} devices): remove one first.", devices::MAX_DEVICES)),
+            _ => self.say("  Pairing closed before the app had an answer."),
+        }
+    }
+
+    /// Let an app in that a person approved. Returns it and its token.
+    pub fn admit(&self, name: &str, platform: &str, access: Access) -> Result<(DeviceInfo, String), devices::Full> {
+        let (device, token) = self.devices.add_app(name, platform, access)?;
+        if !self.json {
+            let only = if access == Access::View { " (may look only)" } else { "" };
+            self.say(&format!("  Paired: {}{only}", device.name));
+        }
+        Ok((device, token))
+    }
+
     pub fn run(self: &Arc<Self>, command: Command) {
         match command {
             Command::State => {
                 let https = self.https.lock().unwrap().clone();
                 self.event(https.to_event());
-                match (self.pairing.status(devices::now()), self.https_url()) {
-                    (Some(open), Some(base)) => self.event(pairing_open_event(&open, &base)),
-                    _ => self.event(pairing_closed_event("closed")),
+                match self.pairing.status(devices::now()) {
+                    Some(open) => self.event(pairing_open_event(&open, self.https_url().as_deref(), &self.invite())),
+                    None => self.event(pairing_closed_event("closed")),
+                }
+                let asking = self.request.lock().unwrap().as_ref().filter(|p| p.answer.is_some()).map(|p| p.event.clone());
+                if let Some(event) = asking {
+                    self.event(event);
                 }
                 self.event(devices_event(&self.devices.snapshot(), self.devices.unsaved().as_deref()));
             }
             Command::Pair(true) => self.open_pairing(),
             Command::Pair(false) => self.close_pairing(),
+            Command::Decide { pid, approve, access } => self.decide(pid, approve, access),
+            Command::Access { id, access } => {
+                self.devices.set_access(&id, access);
+            }
             // The list that follows is the answer: it goes out when it changes.
             Command::Revoke(id) => {
                 self.devices.revoke(&id);
@@ -310,8 +589,10 @@ impl Control {
                 }
             }
             Command::Help => self.say(
-                "  pair              let a device in: shows a code and a QR for 10 minutes\n  \
+                "  pair              let a device in: shows the codes and QRs for 10 minutes\n  \
                  done              close pairing\n  \
+                 approve           let the app in that is asking (approve view: it may look only)\n  \
+                 deny              turn that app away\n  \
                  devices           list the paired devices\n  \
                  revoke <number>   remove a device (its number in the list)",
             ),
@@ -407,6 +688,34 @@ mod tests {
             parse_json(r#"{"cmd":"rename","id":"9f2c41d07ab3e615","name":"Work phone"}"#),
             Some(Command::Rename { id: "9f2c41d07ab3e615".into(), name: "Work phone".into() })
         );
+        assert_eq!(
+            parse_json(r#"{"cmd":"access","id":"9f2c41d07ab3e615","access":"view"}"#),
+            Some(Command::Access { id: "9f2c41d07ab3e615".into(), access: Access::View })
+        );
+        assert_eq!(
+            parse_json(r#"{"cmd":"decide","pid":7,"approve":true,"access":"full"}"#),
+            Some(Command::Decide { pid: Some(7), approve: true, access: Access::Full })
+        );
+        assert_eq!(
+            parse_json(r#"{"cmd":"decide","pid":7,"approve":false}"#),
+            Some(Command::Decide { pid: Some(7), approve: false, access: Access::View })
+        );
+    }
+
+    #[test]
+    fn a_yes_without_a_plain_full_lets_a_device_look_only() {
+        for line in [
+            r#"{"cmd":"decide","pid":7,"approve":true}"#,
+            r#"{"cmd":"decide","pid":7,"approve":true,"access":"FULL"}"#,
+            r#"{"cmd":"decide","pid":7,"approve":true,"access":"admin"}"#,
+            r#"{"cmd":"decide","pid":7,"approve":true,"access":true}"#,
+        ] {
+            assert_eq!(parse_json(line), Some(Command::Decide { pid: Some(7), approve: true, access: Access::View }), "{line}");
+        }
+        assert_eq!(
+            parse_json(r#"{"cmd":"access","id":"9f2c41d07ab3e615","access":"everything"}"#),
+            Some(Command::Access { id: "9f2c41d07ab3e615".into(), access: Access::View })
+        );
     }
 
     #[test]
@@ -421,6 +730,11 @@ mod tests {
             r#"{"cmd":"revoke"}"#,
             r#"{"cmd":"revoke","id":""}"#,
             r#"{"cmd":"rename","id":"9f2c41d07ab3e615"}"#,
+            r#"{"cmd":"access","id":"9f2c41d07ab3e615"}"#,
+            r#"{"cmd":"access","access":"full"}"#,
+            r#"{"cmd":"decide","approve":true,"access":"full"}"#,
+            r#"{"cmd":"decide","pid":"7","approve":true}"#,
+            r#"{"cmd":"decide","pid":7}"#,
             r#"{"cmd":"list"}"#,
         ] {
             assert_eq!(parse_json(line), None, "for {line:?}");
@@ -437,29 +751,51 @@ mod tests {
         assert_eq!(parse_typed("devices"), Some(Command::List));
         assert_eq!(parse_typed("revoke 2"), Some(Command::RevokeNth(2)));
         assert_eq!(parse_typed("help"), Some(Command::Help));
-        for line in ["", "revoke", "revoke 0", "revoke x", "revoke 1 2", "pair now", "ls"] {
+        assert_eq!(parse_typed("approve"), Some(Command::Decide { pid: None, approve: true, access: Access::Full }));
+        assert_eq!(parse_typed("Approve View"), Some(Command::Decide { pid: None, approve: true, access: Access::View }));
+        assert_eq!(parse_typed("deny"), Some(Command::Decide { pid: None, approve: false, access: Access::View }));
+        for line in ["", "revoke", "revoke 0", "revoke x", "revoke 1 2", "pair now", "ls", "approve all", "approve view now", "deny it"] {
             assert_eq!(parse_typed(line), None, "for {line:?}");
         }
     }
 
     #[test]
     fn events_have_the_shape_settings_reads() {
-        let open = pairing::Open { code: "048213".into(), expires: 1766480600, serial: 1 };
-        let ev = pairing_open_event(&open, "https://mac.tail1234.ts.net/");
+        let open = pairing::Open { code: "048213".into(), app_code: "K7Q2-9XMF".into(), expires: 1766480600, serial: 1 };
+        let ev = pairing_open_event(&open, Some("https://mac.tail1234.ts.net/"), &invite());
         assert_eq!(ev["event"], "pairing");
         assert_eq!(ev["open"], true);
         assert_eq!(ev["code"], "048213");
         assert_eq!(ev["expires"], 1766480600u64);
         assert_eq!(ev["url"], "https://mac.tail1234.ts.net/#pair=048213");
         assert!(ev["qr"].as_str().is_some_and(|art| art.lines().count() > 10));
+        // The part for an app, with the link exactly as the app reads it.
+        assert_eq!(ev["app"]["code"], "K7Q2-9XMF");
+        assert_eq!(ev["app"]["link"], "playdown://pair?c=K7Q2-9XMF&a=100.88.14.7%3A7423&a=192.168.1.20%3A7423&n=Zico%27s%20Mac");
+        assert_eq!(
+            ev["app"]["addrs"],
+            json!([{ "addr": "100.88.14.7:7423", "kind": "tailscale" }, { "addr": "192.168.1.20:7423", "kind": "lan" }])
+        );
+        assert_eq!(ev["app"]["name"], "Zico's Mac");
+        assert!(ev["app"]["qr"].as_str().is_some_and(|art| art.lines().count() > 10));
+        // Without the HTTPS address the page has nowhere to type its digits:
+        // they are left out, and the part for an app stays.
+        let ev = pairing_open_event(&open, None, &invite());
+        assert_eq!(ev["open"], true);
+        for absent in ["code", "url", "qr"] {
+            assert!(ev.get(absent).is_none(), "{absent}");
+        }
+        assert_eq!(ev["app"]["code"], "K7Q2-9XMF");
         assert_eq!(pairing_closed_event("locked"), json!({ "event": "pairing", "open": false, "reason": "locked" }));
+        assert_eq!(request_end_event(7, "denied"), json!({ "event": "request", "pid": 7, "end": "denied" }));
 
-        let phone = DeviceInfo { id: "9f2c41d07ab3e615".into(), name: "iPhone".into(), created: 5, seen: 9, online: true };
+        let phone = device("iPhone", true);
         assert_eq!(
             devices_event(&[phone], None),
-            json!({ "event": "devices", "saved": true, "devices": [
-                { "id": "9f2c41d07ab3e615", "name": "iPhone", "created": 5, "seen": 9, "online": true }
-            ] })
+            json!({ "event": "devices", "saved": true, "devices": [{
+                "id": "9f2c41d07ab3e615", "name": "iPhone", "created": 5, "seen": 9, "online": true,
+                "kind": "app", "access": "view", "platform": "Android 14", "via": "lan",
+            }] })
         );
         assert_eq!(devices_event(&[], None), json!({ "event": "devices", "devices": [], "saved": true }));
         assert_eq!(
@@ -468,9 +804,39 @@ mod tests {
         );
     }
 
+    fn invite() -> Invite {
+        Invite {
+            addrs: vec![("100.88.14.7:7423".into(), "tailscale"), ("192.168.1.20:7423".into(), "lan")],
+            name: "Zico's Mac".into(),
+        }
+    }
+
+    fn device(name: &str, online: bool) -> DeviceInfo {
+        DeviceInfo {
+            id: "9f2c41d07ab3e615".into(),
+            name: name.into(),
+            created: 5,
+            seen: 9,
+            online,
+            kind: Kind::App,
+            access: Access::View,
+            platform: "Android 14".into(),
+            via: "lan",
+        }
+    }
+
+    #[test]
+    fn a_link_for_an_app_keeps_odd_names_and_addresses_whole() {
+        assert_eq!(percent("abc-XYZ_0.9~"), "abc-XYZ_0.9~");
+        assert_eq!(percent("a b&c=d#e?f/g:h"), "a%20b%26c%3Dd%23e%3Ff%2Fg%3Ah");
+        assert_eq!(percent("Büro"), "B%C3%BCro");
+        let odd = Invite { addrs: vec![("10.0.0.2:7423".into(), "lan")], name: "R&D #1 = \"lab\"".into() };
+        assert_eq!(odd.link("ABCD-2345"), "playdown://pair?c=ABCD-2345&a=10.0.0.2%3A7423&n=R%26D%20%231%20%3D%20%22lab%22");
+    }
+
     #[test]
     fn no_event_line_looks_like_the_address_list() {
-        let named = |name: &str| DeviceInfo { id: "9f2c41d07ab3e615".into(), name: name.into(), created: 5, seen: 9, online: false };
+        let named = |name: &str| device(name, false);
         for name in ["urls", "\"urls\"", "my urls", "iPhone"] {
             let event = devices_event(&[named(name)], None);
             let line = event_line(&event);
@@ -478,8 +844,9 @@ mod tests {
             // It still reads back as the same event.
             assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), event);
         }
-        let open = pairing::Open { code: "048213".into(), expires: 1, serial: 1 };
-        assert!(!event_line(&pairing_open_event(&open, "https://mac.tail1234.ts.net/")).contains("\"urls\""));
+        let open = pairing::Open { code: "048213".into(), app_code: "K7Q2-9XMF".into(), expires: 1, serial: 1 };
+        let named_urls = Invite { addrs: vec![], name: "urls".into() };
+        assert!(!event_line(&pairing_open_event(&open, Some("https://mac.tail1234.ts.net/"), &named_urls)).contains("\"urls\""));
     }
 
     /// A control with its device list in a temporary folder of its own.
@@ -489,7 +856,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("playdown-remote-test-control-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let devices = Devices::load(dir.join("remote-devices.json"));
-        (Control::new(true, false, "token".into(), devices, https), dir)
+        (Control::new(true, false, "token".into(), 7423, devices, https), dir)
     }
 
     fn ready() -> https::State {
@@ -528,13 +895,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_does_not_open_without_the_https_address() {
+    async fn pairing_opens_without_the_https_address_for_an_app() {
         for state in [https::State::Off, https::State::Starting, https::State::Error { error: "e".into(), hint: "h".into() }] {
             let (ctl, dir) = control(state);
             ctl.open_pairing();
-            assert_eq!(ctl.pairing.status(devices::now()), None);
+            let open = ctl.pairing.status(devices::now()).expect("an app needs no HTTPS address");
+            assert!(matches!(ctl.ask(&open.app_code, "Pixel 8", "Android 14", "0123456789abcdef", "lan"), Asked::Wait { .. }));
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// An app asks with the right code and a person answers: what the app is told.
+    async fn asked_and_answered(ctl: &Arc<Control>, answer: Command) -> (u64, Decision) {
+        let open = ctl.pairing.status(devices::now()).unwrap();
+        let Asked::Wait { pid, answer: told } = ctl.ask(&open.app_code, "Pixel 8", "Android 14", "0123456789abcdef", "lan") else {
+            panic!("the right code was refused")
+        };
+        let answer = match answer {
+            Command::Decide { approve, access, .. } => Command::Decide { pid: Some(pid), approve, access },
+            other => other,
+        };
+        ctl.run(answer);
+        (pid, told.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_app_is_let_in_only_after_a_person_says_yes() {
+        let (ctl, dir) = control(https::State::Off);
+        // No window: the same answer as a wrong code.
+        assert!(matches!(ctl.ask("K7Q2-9XMF", "Pixel 8", "Android 14", "0123456789abcdef", "lan"), Asked::Refused));
+        ctl.open_pairing();
+        // The code alone lets nobody in.
+        let (pid, said) = asked_and_answered(&ctl, Command::Decide { pid: None, approve: false, access: Access::Full }).await;
+        assert_eq!(said, Decision::Deny);
+        ctl.finish(pid, "denied");
+        assert!(ctl.devices.snapshot().is_empty());
+        // Yes, and what it may do.
+        let (pid, said) = asked_and_answered(&ctl, Command::Decide { pid: None, approve: true, access: Access::View }).await;
+        assert_eq!(said, Decision::Approve(Access::View));
+        let (device, token) = ctl.admit("Pixel 8", "Android 14", Access::View).unwrap();
+        ctl.finish(pid, "approved");
+        assert_eq!((device.kind, device.access, device.platform.as_str()), (Kind::App, Access::View, "Android 14"));
+        assert_eq!(ctl.devices.verify(&token).map(|d| d.id), Some(device.id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_another_request_reaches_nobody() {
+        let (ctl, dir) = control(https::State::Off);
+        ctl.open_pairing();
+        let open = ctl.pairing.status(devices::now()).unwrap();
+        let Asked::Wait { pid, answer: mut told } = ctl.ask(&open.app_code, "Pixel 8", "", "0123456789abcdef", "lan") else { panic!() };
+        ctl.run(Command::Decide { pid: Some(pid + 1), approve: true, access: Access::Full });
+        assert!(told.try_recv().is_err(), "a yes for another request let this one in");
+        // One at a time: a second app is told to wait its turn, and uses no try.
+        assert!(matches!(ctl.ask(&open.app_code, "Tablet", "", "fedcba9876543210", "lan"), Asked::Busy));
+        ctl.run(Command::Decide { pid: Some(pid), approve: true, access: Access::Full });
+        assert_eq!(told.await.unwrap(), Decision::Approve(Access::Full));
+        // Answered, but its app has not been told yet: still not free.
+        assert!(matches!(ctl.ask(&open.app_code, "Tablet", "", "fedcba9876543210", "lan"), Asked::Busy));
+        ctl.finish(pid + 1, "left"); // not this request: nothing happens
+        assert!(matches!(ctl.ask(&open.app_code, "Tablet", "", "fedcba9876543210", "lan"), Asked::Busy));
+        ctl.finish(pid, "approved");
+        assert!(matches!(ctl.ask(&open.app_code, "Tablet", "", "fedcba9876543210", "lan"), Asked::Wait { .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_app_that_is_asking_is_turned_away_when_the_window_closes() {
+        for close in ["close", "reopen", "lock"] {
+            let (ctl, dir) = control(ready());
+            ctl.open_pairing();
+            let open = ctl.pairing.status(devices::now()).unwrap();
+            let Asked::Wait { answer: told, .. } = ctl.ask(&open.app_code, "Pixel 8", "", "0123456789abcdef", "lan") else { panic!() };
+            match close {
+                "close" => ctl.close_pairing(),
+                "reopen" => ctl.open_pairing(),
+                _ => {
+                    for _ in 0..pairing::TRIES {
+                        ctl.pair("x", "x");
+                    }
+                }
+            }
+            assert_eq!(told.await.unwrap(), Decision::Cancelled, "{close}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_app_codes_lock_the_window_and_a_full_list_asks_nobody() {
+        let (ctl, dir) = control(https::State::Off);
+        ctl.open_pairing();
+        let open = ctl.pairing.status(devices::now()).unwrap();
+        for _ in 0..pairing::TRIES {
+            assert!(matches!(ctl.ask("AAAA-AAAA", "x", "", "0123456789abcdef", "lan"), Asked::Refused));
+        }
+        assert!(matches!(ctl.ask(&open.app_code, "x", "", "0123456789abcdef", "lan"), Asked::Refused));
+        for n in 0..devices::MAX_DEVICES {
+            ctl.devices.add(&format!("Device {n}")).unwrap();
+        }
+        ctl.open_pairing();
+        let open = ctl.pairing.status(devices::now()).unwrap();
+        assert!(matches!(ctl.ask(&open.app_code, "x", "", "0123456789abcdef", "lan"), Asked::Full));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -566,6 +1029,9 @@ mod tests {
         let left = ctl.devices.snapshot();
         assert_eq!(left.len(), 1);
         assert_eq!((left[0].id.as_str(), left[0].name.as_str()), (a.id.as_str(), "Work phone"));
+        assert_eq!(left[0].access, Access::Full);
+        ctl.run(Command::Access { id: a.id.clone(), access: Access::View });
+        assert_eq!(ctl.devices.snapshot()[0].access, Access::View);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -506,7 +506,7 @@ mod tests {
             viewers: AtomicU32::new(0),
             ui: Default::default(),
             ui_changed: Default::default(),
-            ctl: Default::default(),
+            askers: Default::default(),
         });
         let mut parser = vt100::Parser::new(VT_ROWS, VT_COLS, 0);
         parser.process(screen_bytes);

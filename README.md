@@ -19,6 +19,9 @@ any plain TUI, unmodified.
   your network RTT, nothing more.
 - 🔒 **Token-gated** — a fresh token per run, shown as a QR code in the
   terminal. Scan → connected. No accounts, no cloud, no telemetry.
+- **An app on the home screen** - over Tailscale HTTPS a phone is paired once
+  and the page can be kept as an app: no link to scan again, also after
+  restarts.
 - 🪶 **One small binary** — xterm.js is embedded; the page makes zero
   external requests.
 - 🤖 **Telegram bot (optional)** — your own bot pings you when an agent
@@ -48,7 +51,6 @@ USAGE: playdown-remote [OPTIONS]
   --https                 Also answer on https://<machine>.<tailnet>.ts.net (Tailscale Serve)
   --https-off             Remove that HTTPS address from Tailscale, then exit
   --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)
-  --app-devices <PATH>    Devices paired from the Playdown mobile app (default: ~/.playdown/app-devices.json)
 ```
 
 ## HTTPS address through Tailscale (optional)
@@ -99,54 +101,79 @@ Good to know:
 
 ### Pair a device
 
-A paired device opens the HTTPS address and is in: no link, no QR, also after
-the companion or Playdown restarts.
+A paired device is in without a link and without a QR, also after the
+companion or Playdown restarts. There are two kinds:
 
-1. With the companion running in a terminal (`playdown-remote --https`), type
-   `pair`. It shows a 6-digit code and a QR, good for 10 minutes.
-2. On the phone, scan that QR, or open the HTTPS address and type the code.
-3. The code works for several devices while pairing is open. Type `done` to
-   close it early. Five wrong codes close it too.
+- **A browser** on a phone or tablet. It opens the HTTPS address, so it needs
+  `--https`.
+- **An app** that speaks the protocol under [For apps](#for-apps). It connects
+  by address, over Tailscale or over Wi-Fi.
+
+1. With the companion running in a terminal, type `pair`. For 10 minutes it
+   shows a 6-digit code and a QR for a browser (only while the HTTPS address
+   is up), and an 8-character code and a QR for an app.
+2. **Browser:** scan the first QR, or open the HTTPS address and type the 6
+   digits.
+3. **App:** scan the second QR, or type the 8 characters and the address in
+   the app. The terminal then says who asks, how it came in, and 6 digits. If
+   the app shows the same digits, type `approve`, or `approve view` to let it
+   look only. Otherwise type `deny`. One app is asked about at a time, and it
+   waits up to 2 minutes for the answer.
+4. The codes work for several devices while pairing is open. Type `done` to
+   close it early. Five wrong codes, of either kind, close it too.
 
 `devices` lists what is paired and `revoke <number>` removes one: it is cut off
 at once and its pairing is void. On the phone, **Forget** under the session
-list does the same for that device. Up to 12 devices can be paired, and one
+list does the same for that browser. Up to 12 devices can be paired, and one
 that has not come back for 400 days is forgotten.
+
+Each device is let in to do everything or to look only. Playdown sets that
+under Settings; from the terminal, remove the device and pair it again.
+
+> **An app over Wi-Fi is not encrypted.** Its key travels as plain text, so
+> anyone on the same network can read it and use it until you remove the
+> device. The companion says how an app came in before you approve it. Use
+> Tailscale on networks you do not own.
 
 If the list cannot be saved (a full disk, a folder that cannot be written), the
 companion says so and tries again every 30 seconds. A removed device stays out
 while the companion runs, but until the list is saved a restart would let it
 in again.
 
-Pairing only exists on the HTTPS address. On the plain `http://` addresses the
-page takes the link of the current run, as before.
+A browser is paired on the HTTPS address only. On the plain `http://`
+addresses the page takes the link of the current run, as before.
 
-## Playdown mobile app
+### Use it as an app
 
-The Playdown Android app (phone and tablet) pairs with this companion in a
-different way from a browser: over the LAN or Tailscale, with no HTTPS address
-needed, and it keeps its own list of devices (`--app-devices`), separate from
-the browser devices above.
+On the HTTPS address the page can be put on the home screen. It then opens
+like an app: full screen, its own icon, no address to remember and no tab to
+close by accident. A paired device that is still in the browser is told so
+once, at the top of the session list.
 
-1. In Playdown, open **Settings > Devices > Pair a phone or tablet**. The
-   bridge asks this companion for a pairing window and shows a 6-digit code and
-   a QR (`playdown://pair?c=<code>&a=<host:port>...`).
-2. In the app, scan the QR or type the code. The app calls `POST /pair`; the
-   computer shows the same 6 digits and asks you to approve the device as
-   **full access** or **view only**.
-3. The app gets a device token (`dt`) it keeps in the Android Keystore, and
-   connects to `/ws?dt=...`. Removing the device in Playdown cuts its open
-   connection at once.
+- **iPhone and iPad** (Safari): tap **Share**, then **Add to Home Screen**.
+  Open the app from the home screen. If it asks for a code, pair it once more:
+  on iOS the app does not always share what Safari stored. Type the code in the
+  app, because the QR opens Safari and not the app.
+- **Android** (Chrome): press **Install app** in the tip the page shows after
+  pairing, or pick **Install app** / **Add to Home screen** in the browser's
+  menu. Other browsers usually have such an entry in their menu too.
 
-Only loopback, private-range and Tailscale addresses may pair. Five wrong codes
-close the window. `GET /info` returns the name and versions (no secrets).
+What the app does:
 
-Besides the terminals and Claude chats the page uses, an app device can send
-`rpc` requests (file tree, read and save files, meters, process list). The
-companion keeps an allowlist and drops writes from view-only devices, and
-Playdown checks the same list again before running anything. Terminal output
-is sent only for the sessions a device has attached. The protocol is in
-`BRIDGE_PROTOCOL.md` of the Playdown repository.
+- It always opens on the session list.
+- It needs Tailscale on, also at home: the HTTPS address only exists there.
+- While the computer cannot be reached (asleep, Tailscale off, Playdown
+  closed) it says so and keeps trying, and comes back by itself. A computer
+  that falls asleep says nothing, so an app that has heard nothing for 15
+  seconds asks it; no answer twice, and the app says so.
+- After the companion was updated, the app loads the new page by itself.
+
+For that the browser keeps a copy of the page and its scripts on the phone and
+uses it when the computer does not answer within 3 seconds. The computer
+always comes first, and nothing else is kept. On the plain `http://` addresses
+none of this exists: nothing is kept, and the page does not offer itself as an
+app. Put on the home screen from there it is a bookmark that opens the
+browser.
 
 ## On the phone
 
@@ -277,10 +304,148 @@ This is pattern matching, not a guarantee:
   accepted only from requests that came through Tailscale Serve on this
   computer and from the companion's own page, so it is of no use on the LAN
   port or to another site open in the phone's browser.
-- **Pairing** needs the 6-digit code, which exists only while you opened
-  pairing on the computer: 10 minutes, five tries, and only reachable from
-  inside your tailnet.
+- **Pairing a browser** needs the 6-digit code, which exists only while you
+  opened pairing on the computer: 10 minutes, five tries, and only reachable
+  from inside your tailnet.
+- **A paired app** holds a random key of its own, of which the computer keeps
+  just the SHA-256, in the same file. The key is not a cookie and a cookie is
+  not a key: neither is accepted in the other's place.
+- **Pairing an app** needs the 8-character code and then your yes on the
+  computer. Both sides show 6 digits made from the code and a random value of
+  the app; they differ when something in between changed the request. This
+  does not make Wi-Fi safe: there the code, the answer and the key travel as
+  plain text, so someone on the same network can read the key, and someone who
+  can change the traffic can take it. Over Tailscale all of it is encrypted.
+- **What a device may do** is kept per device. One that may look only gets the
+  page without keys and its input is refused by the companion, not just hidden.
+- **Files and meters for an app** (`rpc`): an app can ask Playdown for a fixed
+  list of commands: list and read files, save them, search, meters and
+  processes. A browser cannot, on the link or as a paired device. An app that
+  may look only cannot write, and reads only inside the folders that are open
+  in Playdown; both the companion and Playdown check. An app that may do
+  everything is not held to those folders: it can type in a terminal, which
+  reaches every file anyway. So on Wi-Fi, where the key can be read by others
+  on the network, pair an app to look only or not at all.
+- **A device that went silent** is let go after 45 seconds: it no longer
+  counts as connected and frees the terminal it last sized.
+- **The app's copy on the phone** holds the page and its scripts, the same for
+  everyone: no key, no session list, no terminal output. It exists on the
+  HTTPS address only.
 - `--view-only` for read-only monitoring.
+
+## Supervisor protocol
+
+Playdown starts the companion with `--json --parent-pid <pid>` and talks to it
+in JSON lines. Your own tool can do the same.
+
+- `--json`: one JSON object per line on stdout. Logs go to stderr.
+- `--parent-pid <PID>`: exit when that process is gone.
+
+Printed on stdout:
+
+| Line | When |
+|---|---|
+| `{"event":"ready","version","port","view_only","urls","features","https"}` | Once, at start. `urls` as below, `features` is `["https","pairing","apps"]`, `https` is the `https` line without `event` |
+| `{"event":"urls","urls":[{"url","kind","qr"}]}` | The addresses changed. `kind` is `lan` or `tailscale`, `qr` is the QR as text |
+| `{"event":"https","state"}` | The HTTPS address changed. `state` is `off`, `starting`, `ready` (with `url`) or `error` (with `error` and `hint`) |
+| `{"event":"pairing","open":true,"expires","app":{"code","link","qr","addrs":[{"addr","kind"}],"name"}}` | Pairing opened, or the HTTPS address changed while it was open. `expires` is in Unix seconds. `app` is for an app: its code, the `playdown://pair` link and that link as a QR, the addresses it may try (`kind` is `tailscale` or `lan`) and this computer's name. While the HTTPS address is up there is also `code`, `url` and `qr` for a browser; `url` carries the code |
+| `{"event":"pairing","open":false,"reason"}` | Pairing ended. `reason` is `closed`, `expired` or `locked` (five wrong codes) |
+| `{"event":"request","pid","name","platform","via","encrypted","confirm"}` | An app asks to be let in. `via` is `tailscale` or `lan`, `encrypted` is `false` over Wi-Fi, `confirm` is the 6 digits the app shows too. Answer with `decide` |
+| `{"event":"request","pid","end"}` | That request is over. `end` is `approved`, `denied`, `timeout` (no answer in 2 minutes), `cancelled` (pairing closed), `left` (the app stopped waiting) or `full` (12 devices are paired) |
+| `{"event":"devices","devices":[{"id","name","created","seen","online","kind","access","platform","via"}],"saved"}` | The paired devices changed. Times are in Unix seconds. `kind` is `browser` or `app`, `access` is `full` or `view`, `via` is how it last came in (`https`, `tailscale`, `lan`, or empty). `saved` is `false` (with `error`) while the list could not be written to its file |
+
+Read from stdin, one JSON object per line of at most 4096 bytes. Anything else
+is ignored, and a closed stdin is fine:
+
+| Line | Does |
+|---|---|
+| `{"cmd":"state"}` | Prints the `https`, `pairing` and `devices` lines again, and the `request` line of an app that is waiting |
+| `{"cmd":"pair","open":true}` | Opens pairing (`false` closes it). It opens without the HTTPS address too, for an app |
+| `{"cmd":"decide","pid":<pid>,"approve":true,"access":"full"}` | Answers the request with that `pid`. Without `"access":"full"` the app may look only. `"approve":false` turns it away |
+| `{"cmd":"access","id":"<device id>","access":"view"}` | Sets what a device may do, `full` or `view`. Its connections are closed, so it comes back in the new mode |
+| `{"cmd":"revoke","id":"<device id>"}` | Removes a device and cuts its connections |
+| `{"cmd":"rename","id":"<device id>","name":"<name>"}` | Renames a device |
+
+## For apps
+
+What a native app needs to pair and to connect. The port is the companion's
+(`7423` by default), on any of its addresses, over plain HTTP.
+
+**`GET /info`** needs no key and tells nothing secret:
+
+```json
+{ "name": "my-mac", "proto": 2, "version": "0.7.0", "pairing": true }
+```
+
+`pairing` is `true` while pairing is open. `proto` is the protocol number of
+the WebSocket below: 1 has terminals and Claude chats as the page uses them,
+2 adds `rpc`, `workspaces`, and terminal output only for attached sessions.
+
+**`POST /pair`** asks to be let in. The body is JSON of at most 4096 bytes:
+
+```json
+{ "code": "K7Q2-9XMF", "deviceName": "Pixel 8", "platform": "Android 14", "nonce": "0123456789abcdef0123456789abcdef" }
+```
+
+The code is the 8 characters, with or without the dash, in any case. The
+nonce is a new random value for each request: 8 to 64 letters, digits, `-` or
+`_` (32 hex digits are a good choice). The answer comes when a person on the computer decided, so wait for it up to 135
+seconds on one connection, and close that connection to stop asking.
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 | `{"token","access","deviceId","computerName"}` | Let in. Keep `token`: it is shown once. `access` is `full` or `view` |
+| 400 | `{"error":"bad_request"}` | The body is not as above |
+| 403 | `{"error":"invalid_or_expired"}` | Wrong code, or pairing is not open |
+| 403 | `{"error":"declined"}` | The person said no |
+| 408 | `{"error":"timeout"}` | Nobody answered in 2 minutes |
+| 409 | `{"error":"cancelled"}` | Pairing was closed while waiting |
+| 409 | `{"error":"full"}` | 12 devices are paired: one has to be removed first |
+| 429 | `{"error":"busy"}` | Another app is waiting for its answer |
+
+While waiting, show the person 6 digits to compare with the computer: the
+first 4 bytes of `SHA-256("<code>:<nonce>")` as a big-endian number, modulo
+1,000,000, written with 6 digits. `<code>` is the 8 characters in upper case
+without the dash. For the request above that is `302636`.
+
+**The QR** holds a link with the code, the addresses to try in that order
+(Tailscale first) and the computer's name:
+
+```
+playdown://pair?c=K7Q2-9XMF&a=100.88.14.7%3A7423&a=192.168.1.20%3A7423&n=my-mac
+```
+
+**`GET /ws?dt=<token>`** opens the WebSocket of the [bridge
+protocol](https://github.com/z-alamsyah/playdown/blob/main/BRIDGE_PROTOCOL.md),
+as the page uses it. Status 401 means the device was removed: pair again, do
+not retry. `GET /auth?dt=<token>` asks the same without opening anything:
+204 for a paired app, 401 for a removed one. The first frame is `hello`, which
+carries `proto`, `version` and `view_only` for this device. When what the
+device may do is changed on the computer, its connection is closed: connect
+again and read `hello`.
+
+- **Stay heard.** Send something at least every 15 seconds:
+  `{"op":"ping"}` is answered with `{"ev":"pong"}`, and a WebSocket ping
+  frame counts too. A connection that sent nothing for 45 seconds is closed.
+  No `pong` for a while means the computer is asleep or out of reach.
+- **Lists.** After `hello` come the latest `sessions` and `workspaces` (one
+  entry per Playdown window), and again whenever they change.
+- **Terminals.** `output` and `scrollback` of a session arrive only after
+  `{"op":"attach","id"}` on this connection, so attach again after
+  reconnecting. `{"op":"rename","id","name"}` names a tab; like typing, it is
+  refused for a device that may look only.
+- **Files and meters.** `{"op":"rpc","rid","cmd","args"}` runs one of
+  Playdown's commands for a device (the list is in the bridge protocol, under
+  "Commands for a device"). The answer is
+  `{"ev":"rpc_result","rid","ok":true,"result"}` or
+  `{"ev":"rpc_result","rid","ok":false,"error"}`, and it comes to this
+  connection only, as do the `fs_change` lines of a folder it watches with
+  `fs_watch`. A request can be 16 MiB at most. The companion sets which
+  device asks and whether it may write; `cid` and `ro` in a request are
+  overwritten. Errors to expect: `this device is view-only`,
+  `outside the folders open in Playdown` (a look-only device, see the
+  security model), `not available remotely` (not on the list),
+  `Playdown is not running`.
 
 ## How it works
 

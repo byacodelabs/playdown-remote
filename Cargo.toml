@@ -1,6 +1,6 @@
 [package]
 name = "playdown-remote"
-version = "0.6.0"
+version = "0.7.0"
 description = "Remote access companion for Playdown — control your terminal sessions and agents from a phone browser"
 authors = ["z-alamsyah"]
 license = "MIT"
@@ -23,7 +23,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Virtual terminal for readable /tail snippets — TUIs repaint with cursor
 # positioning, so only a rendered screen (not the byte stream) reads as text.
 vt100 = "0.15"
-sha2 = "0.10"
 
 [profile.release]
 codegen-units = 1
