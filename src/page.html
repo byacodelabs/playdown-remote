@@ -681,6 +681,7 @@
 
   const $ = (id) => document.getElementById(id);
   const online = () => ws && ws.readyState === 1;
+  let serverProto = 0; // wire protocol of the companion we talk to (hello.proto)
 
   function b64ToBytes(b64) {
     const bin = atob(b64);
@@ -3052,6 +3053,54 @@
     if (term) term.blur(); // let the iOS keyboard close
   }
 
+  // ---- connection health ----
+  // A phone that sleeps or switches network keeps a socket that looks open and
+  // is dead. So: ping every 15 s, drop a link that has been silent for 40 s,
+  // retry with a growing delay, and re-check the moment the page is visible
+  // again instead of waiting for the next timer.
+  let reconnectTimer = null, backoff = 1000, lastRx = 0, pingTimer = null, pongTimer = null;
+  const BACKOFF_MAX = 10000;
+
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimer);
+    const d = backoff;
+    backoff = Math.min(backoff * 2, BACKOFF_MAX);
+    reconnectTimer = setTimeout(connect, d + Math.floor(Math.random() * 250));
+  }
+  function stopHeartbeat() { clearInterval(pingTimer); clearTimeout(pongTimer); }
+  function startHeartbeat() {
+    stopHeartbeat();
+    pingTimer = setInterval(() => {
+      if (!online()) return;
+      if (Date.now() - lastRx > 40000) return dropSocket();
+      ws.send('{"op":"ping"}');
+    }, 15000);
+  }
+  // Abandon the socket now (a dead link can take minutes to report its own
+  // close) and connect again at once.
+  function dropSocket() {
+    const old = ws;
+    ws = null;
+    stopHeartbeat();
+    $("conn").classList.remove("up");
+    if (old) { old.onopen = old.onmessage = old.onclose = null; try { old.close(); } catch (e) { /* already gone */ } }
+    backoff = 1000;
+    connect();
+  }
+  // The page came back (screen on, tab shown, network back): is the link alive?
+  function healthCheck() {
+    if (expired) return;
+    if (!ws || ws.readyState > 1) { clearTimeout(reconnectTimer); backoff = 1000; return connect(); }
+    if (ws.readyState !== 1) return; // still connecting
+    const t0 = Date.now();
+    ws.send('{"op":"ping"}');
+    clearTimeout(pongTimer);
+    pongTimer = setTimeout(() => { if (lastRx < t0) dropSocket(); }, 3000);
+  }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") healthCheck(); });
+  addEventListener("online", healthCheck);
+  addEventListener("pageshow", healthCheck);
+
   // The computer runs with another mode or version than this page was made
   // with. A paired page comes back by itself after a restart, so nobody loads
   // it again: it would go on showing keys the computer now ignores, or hide
@@ -3237,17 +3286,31 @@
   }
 
   function connect() {
+    clearTimeout(reconnectTimer);
+    if (ws && ws.readyState <= 1) return; // already connecting or open
     let opened = false;
     // The link of this run carries its token. A paired device sends none: the
     // browser adds its cookie.
     const how = way === "token" ? `?token=${token}` : "";
-    ws = new WebSocket(`${SECURE ? "wss" : "ws"}://${location.host}/ws${how}`);
-    ws.onopen = () => {
-      opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
+    const sock = new WebSocket(`${SECURE ? "wss" : "ws"}://${location.host}/ws${how}`);
+    ws = sock;
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      opened = true; backoff = 1000; lastRx = Date.now(); startHeartbeat();
+      $("conn").classList.add("up"); sock.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
-      if (view === "chat" && chat.id) { chat.wait = true; chat.asked = {}; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
+      if (view === "chat" && chat.id) { chat.wait = true; chat.asked = {}; sock.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
+      // ...and a terminal missed the output while we were away: start it over
+      // from the scrollback replay.
+      if (view === "term" && current && term) {
+        term.reset();
+        sock.send(JSON.stringify({ op: "attach", id: current }));
+        sendResize();
+      }
     };
-    ws.onclose = async () => {
+    sock.onclose = async () => {
+      if (ws !== sock) return; // replaced by dropSocket()
+      stopHeartbeat();
       $("conn").classList.remove("up");
       // A paired device asks the computer first: it may have been removed there.
       if (way === "device") { enterSoon(); return; }
@@ -3262,14 +3325,18 @@
           return showExpired();
         }
       }
-      setTimeout(connect, 2000);
+      scheduleReconnect();
     };
-    ws.onmessage = (m) => {
+    sock.onmessage = (m) => {
+      if (ws !== sock) return;
+      lastRx = Date.now();
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
+      if (ev.ev === "pong") return;
       if (ev.ev === "hello") {
         if (stalePage(ev.version, ev.view_only)) return;
         tsHost = ev.tailscale || "";
+        serverProto = ev.proto | 0;
         // Renamed on the computer since this page last asked.
         if (device && ev.device && ev.device !== device.name) {
           device.name = ev.device;

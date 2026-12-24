@@ -501,10 +501,12 @@ mod tests {
             last_sessions: Mutex::new(Some(
                 r#"{"ev":"sessions","sessions":[{"id":"s1","label":"zsh","status":"idle"}]}"#.to_string(),
             )),
+            last_workspaces: Mutex::new(None),
             connected: Mutex::new(true),
             viewers: AtomicU32::new(0),
             ui: Default::default(),
             ui_changed: Default::default(),
+            ctl: Default::default(),
         });
         let mut parser = vt100::Parser::new(VT_ROWS, VT_COLS, 0);
         parser.process(screen_bytes);

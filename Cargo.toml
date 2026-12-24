@@ -23,6 +23,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Virtual terminal for readable /tail snippets — TUIs repaint with cursor
 # positioning, so only a rendered screen (not the byte stream) reads as text.
 vt100 = "0.15"
+sha2 = "0.10"
 
 [profile.release]
 codegen-units = 1

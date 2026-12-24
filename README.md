@@ -48,6 +48,7 @@ USAGE: playdown-remote [OPTIONS]
   --https                 Also answer on https://<machine>.<tailnet>.ts.net (Tailscale Serve)
   --https-off             Remove that HTTPS address from Tailscale, then exit
   --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)
+  --app-devices <PATH>    Devices paired from the Playdown mobile app (default: ~/.playdown/app-devices.json)
 ```
 
 ## HTTPS address through Tailscale (optional)
@@ -119,6 +120,33 @@ in again.
 
 Pairing only exists on the HTTPS address. On the plain `http://` addresses the
 page takes the link of the current run, as before.
+
+## Playdown mobile app
+
+The Playdown Android app (phone and tablet) pairs with this companion in a
+different way from a browser: over the LAN or Tailscale, with no HTTPS address
+needed, and it keeps its own list of devices (`--app-devices`), separate from
+the browser devices above.
+
+1. In Playdown, open **Settings > Devices > Pair a phone or tablet**. The
+   bridge asks this companion for a pairing window and shows a 6-digit code and
+   a QR (`playdown://pair?c=<code>&a=<host:port>...`).
+2. In the app, scan the QR or type the code. The app calls `POST /pair`; the
+   computer shows the same 6 digits and asks you to approve the device as
+   **full access** or **view only**.
+3. The app gets a device token (`dt`) it keeps in the Android Keystore, and
+   connects to `/ws?dt=...`. Removing the device in Playdown cuts its open
+   connection at once.
+
+Only loopback, private-range and Tailscale addresses may pair. Five wrong codes
+close the window. `GET /info` returns the name and versions (no secrets).
+
+Besides the terminals and Claude chats the page uses, an app device can send
+`rpc` requests (file tree, read and save files, meters, process list). The
+companion keeps an allowlist and drops writes from view-only devices, and
+Playdown checks the same list again before running anything. Terminal output
+is sent only for the sessions a device has attached. The protocol is in
+`BRIDGE_PROTOCOL.md` of the Playdown repository.
 
 ## On the phone
 

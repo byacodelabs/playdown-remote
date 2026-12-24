@@ -18,6 +18,8 @@ pub struct Hub {
     pub events: broadcast::Sender<String>,
     /// Last `sessions` event — replayed to newly connected web clients.
     pub last_sessions: Mutex<Option<String>>,
+    /// Last `workspaces` event (one entry per Playdown window) — replayed too.
+    pub last_workspaces: Mutex<Option<String>>,
     /// Whether the bridge connection is currently up.
     pub connected: Mutex<bool>,
     /// Devices currently on the web UI, reported to Playdown so it can show
@@ -29,6 +31,9 @@ pub struct Hub {
     pub(crate) ui: Mutex<UiWatches>,
     /// Wakes the bridge task when `ui` changed.
     pub(crate) ui_changed: Notify,
+    /// Pairing and paired devices; set once at startup. Lines from Playdown that
+    /// are for it (see `app_ctl::is_ctl_event`) never reach the phones.
+    pub ctl: std::sync::OnceLock<Arc<crate::app_ctl::Ctl>>,
 }
 
 /// What the phones want from Playdown's chat-UI sessions. This is the state,
@@ -124,16 +129,18 @@ fn ui_op(op: &str, id: &str) -> String {
     serde_json::json!({ "op": op, "id": id }).to_string()
 }
 
-pub fn start(socket_path: String) -> Arc<Hub> {
+pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
     let (to_tx, mut to_rx) = mpsc::channel::<String>(256);
     let hub = Arc::new(Hub {
         to_bridge: to_tx,
         events: broadcast::channel(512).0,
         last_sessions: Mutex::new(None),
+        last_workspaces: Mutex::new(None),
         connected: Mutex::new(false),
         viewers: AtomicU32::new(0),
         ui: Mutex::new(Default::default()),
         ui_changed: Notify::new(),
+        ctl: std::sync::OnceLock::new(),
     });
 
     let hub2 = hub.clone();
@@ -147,12 +154,16 @@ pub fn start(socket_path: String) -> Arc<Hub> {
                     // Introduce ourselves so Playdown's Settings can name this
                     // connection, and re-report viewers after a reconnect.
                     let hello = format!(
-                        "{{\"op\":\"hello\",\"v\":1,\"name\":\"playdown-remote\",\"version\":\"{}\",\"pid\":{},\"caps\":[\"claude-ui\"]}}",
+                        "{{\"op\":\"hello\",\"v\":1,\"name\":\"playdown-remote\",\"version\":\"{}\",\"pid\":{},\"caps\":[\"claude-ui\",\"rpc\",\"pair\"],\"view_only\":{}}}",
                         env!("CARGO_PKG_VERSION"),
-                        std::process::id()
+                        std::process::id(),
+                        view_only
                     );
                     let _ = write.write_all(format!("{hello}\n").as_bytes()).await;
                     hub2.report_viewers();
+                    if let Some(c) = hub2.ctl.get() {
+                        c.announce_devices();
+                    }
                     // A new connection knows nothing: every watched chat is
                     // asked for again (Playdown restarted, or the bridge was off).
                     let mut told = HashSet::new();
@@ -164,6 +175,13 @@ pub fn start(socket_path: String) -> Arc<Hub> {
                             line = lines.next_line() => {
                                 match line {
                                     Ok(Some(line)) => {
+                                        // Pairing and device management: ours alone.
+                                        if crate::app_ctl::is_ctl_event(&line) {
+                                            if let Some(c) = hub2.ctl.get() {
+                                                c.handle(&line);
+                                            }
+                                            continue;
+                                        }
                                         // Playdown dropped us on purpose (the user
                                         // hit Disconnect): stop, don't reconnect -
                                         // that is the whole point of the button.
@@ -177,6 +195,9 @@ pub fn start(socket_path: String) -> Arc<Hub> {
                                         }
                                         if line.contains("\"ev\":\"sessions\"") {
                                             *hub2.last_sessions.lock().unwrap() = Some(line.clone());
+                                        }
+                                        if line.contains("\"ev\":\"workspaces\"") {
+                                            *hub2.last_workspaces.lock().unwrap() = Some(line.clone());
                                         }
                                         let _ = hub2.events.send(line);
                                     }
@@ -218,10 +239,12 @@ mod tests {
             to_bridge: mpsc::channel(1).0,
             events: broadcast::channel(4).0,
             last_sessions: Mutex::new(None),
+            last_workspaces: Mutex::new(None),
             connected: Mutex::new(false),
             viewers: AtomicU32::new(0),
             ui: Mutex::new(Default::default()),
             ui_changed: Notify::new(),
+            ctl: std::sync::OnceLock::new(),
         }
     }
 

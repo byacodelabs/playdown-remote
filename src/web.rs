@@ -6,6 +6,8 @@
 //! requests that came through the HTTPS address (Tailscale Serve on this
 //! computer).
 
+use crate::app_ctl::Ctl as AppCtl;
+use crate::app_devices::{Access, Grant};
 use crate::bridge::Hub;
 use crate::control::{Control, Paired};
 use crate::devices::DeviceInfo;
@@ -20,12 +22,61 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("page.html");
 const XTERM_JS: &str = include_str!("../assets/xterm.js");
 const XTERM_CSS: &str = include_str!("../assets/xterm.css");
 const FIT_JS: &str = include_str!("../assets/addon-fit.js");
 const WEBGL_JS: &str = include_str!("../assets/addon-webgl.js");
+
+/// Wire protocol this companion speaks to its clients (page and app). Sent in
+/// `hello`; a client that needs more than this shows "update Playdown".
+/// 1 = the original web remote + heartbeat (`ping`/`pong`).
+/// 2 = adds `rpc` (allowlisted file / meter commands, answered by `rpc_result`).
+pub const PROTO: u32 = 2;
+
+/// `rpc` commands a device may send, by class. Playdown checks the same list
+/// again (src-tauri/src/rpc.rs): this one stops a bad request early and keeps
+/// view-only devices from writing even if that side had a bug.
+const RPC_READ: &[&str] = &[
+    "list_dir_tree", "is_dir", "read_file", "fs_read_stamped", "read_image_data_url",
+    "search_in_files", "is_git_repo", "git_head_content", "sys_sample", "top_processes",
+    "agent_meters", "agent_usage", "agent_providers", "default_shell", "fs_watch", "fs_unwatch",
+];
+const RPC_WRITE: &[&str] = &[
+    "write_file", "fs_write_stamped", "create_file", "create_dir", "rename_path", "delete_path",
+    "kill_process", "workspace_open", "import_file",
+];
+
+/// Largest `rpc` request forwarded (a saved file travels inside one).
+const MAX_RPC: usize = 16 * 1024 * 1024;
+
+/// Why an `rpc` request is refused here, if it is.
+fn rpc_refusal(cmd: &str, len: usize, view_only: bool) -> Option<&'static str> {
+    if len > MAX_RPC {
+        Some("request too large")
+    } else if RPC_READ.contains(&cmd) {
+        None
+    } else if RPC_WRITE.contains(&cmd) {
+        view_only.then_some("this device is view-only")
+    } else {
+        Some("not available remotely")
+    }
+}
+
+/// Connection ids: each device behind this companion gets its own, so an
+/// `rpc_result` goes only to the device that asked.
+static NEXT_CID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A client that sends nothing for this long is gone (sleeping phone, dead
+/// Wi-Fi: no FIN ever arrives). Clients ping every 15 s, so three misses.
+const IDLE_LIMIT: Duration = Duration::from_secs(45);
+const IDLE_CHECK: Duration = Duration::from_secs(10);
+
+fn idle_expired(last_rx: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_rx) > IDLE_LIMIT
+}
 
 /// The cookie of a paired device. `__Host-` makes the browser hold it to this
 /// host over HTTPS only, whatever the attributes say.
@@ -39,6 +90,8 @@ struct AppState {
     token: Arc<String>,
     view_only: bool,
     ctl: Arc<Control>,
+    /// Devices paired from the Playdown mobile app (see `app_ctl`).
+    app: Arc<AppCtl>,
 }
 
 /// Bind the port up front so a conflict fails fast, before any URLs print.
@@ -63,8 +116,9 @@ pub async fn serve(
     hub: Arc<Hub>,
     view_only: bool,
     ctl: Arc<Control>,
+    app: Arc<AppCtl>,
 ) {
-    let state = AppState { hub, token: Arc::new(token), view_only, ctl };
+    let state = AppState { hub, token: Arc::new(token), view_only, ctl, app };
     let app = Router::new()
         .route("/", get(page))
         .route("/assets/xterm.js", get(|| async { js(XTERM_JS) }))
@@ -72,6 +126,8 @@ pub async fn serve(
         .route("/assets/addon-webgl.js", get(|| async { js(WEBGL_JS) }))
         .route("/assets/xterm.css", get(|| async { css(XTERM_CSS) }))
         .route("/auth", get(auth))
+        .route("/info", get(info))
+        .route("/pair", post(pair))
         .route("/ws", get(ws_upgrade))
         .route("/api/session", get(api_session))
         .route("/api/pair", post(api_pair).layer(DefaultBodyLimit::max(4096)))
@@ -231,16 +287,41 @@ pub(crate) fn same_secret(given: &str, expected: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Who is knocking: the per-run token (the browser page) or an app device's
+/// token (`dt`). None = refused; Some(None) = the run token.
+fn authenticate(q: &HashMap<String, String>, st: &AppState) -> Option<Option<Grant>> {
+    if let Some(dt) = q.get("dt") {
+        return st.app.devices.find(dt).map(Some);
+    }
+    let given = q.get("token").map(String::as_str).unwrap_or("");
+    same_secret(given, &st.token).then_some(None)
+}
+
 /// Lets the page tell a wrong token (a link from an earlier run - the token
 /// changes on every start) apart from an unreachable server: a refused
-/// WebSocket looks the same either way.
+/// WebSocket looks the same either way. The app uses it to tell a revoked
+/// device from an unreachable computer.
 async fn auth(Query(q): Query<HashMap<String, String>>, State(st): State<AppState>) -> StatusCode {
-    let given = q.get("token").map(String::as_str).unwrap_or("");
-    if same_secret(given, &st.token) {
+    if authenticate(&q, &st).is_some() {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED
     }
+}
+
+/// `GET /info`: no secrets, enough for an app to check versions.
+async fn info(State(st): State<AppState>) -> axum::Json<serde_json::Value> {
+    axum::Json(st.app.info())
+}
+
+/// `POST /pair`: trade a pairing code for a device token (after approval).
+async fn pair(
+    State(st): State<AppState>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let (status, json) = st.app.pair(&body, from.ip()).await;
+    (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), axum::Json(json)).into_response()
 }
 
 async fn ws_upgrade(
@@ -250,23 +331,32 @@ async fn ws_upgrade(
     Query(q): Query<HashMap<String, String>>,
     State(st): State<AppState>,
 ) -> Response {
+    // A device paired from the Playdown app: its own token.
+    if q.contains_key("dt") {
+        return match authenticate(&q, &st) {
+            Some(grant) => ws.on_upgrade(move |socket| client(socket, st, None, grant)),
+            None => (StatusCode::UNAUTHORIZED, "bad token").into_response(),
+        };
+    }
     // The link of this run: a token, good on every address.
     if let Some(given) = q.get("token") {
         if !same_secret(given, &st.token) {
             return (StatusCode::UNAUTHORIZED, "bad token").into_response();
         }
-        return ws.on_upgrade(move |socket| client(socket, st, None));
+        return ws.on_upgrade(move |socket| client(socket, st, None, None));
     }
     // A paired device: its cookie, through the HTTPS address, from our page.
     if same_origin(&headers) {
         if let Some((_, device)) = device_of(&peer, &headers, &st) {
-            return ws.on_upgrade(move |socket| client(socket, st, Some(device)));
+            return ws.on_upgrade(move |socket| client(socket, st, Some(device), None));
         }
     }
     (StatusCode::UNAUTHORIZED, "bad token").into_response()
 }
 
-async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
+async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, grant: Option<Grant>) {
+    // A device paired as view-only never writes, whatever the companion's own mode.
+    let view_only = st.view_only || grant.as_ref().is_some_and(|g| g.access == Access::View);
     // A paired device shows as online for as long as it is attached, and is
     // cut off the moment it is removed. Listening starts before the device is
     // counted in, so a removal in between is not missed.
@@ -293,6 +383,31 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
     st.hub.viewers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     st.hub.report_viewers();
     let _viewer = ViewerGuard(st.hub.clone());
+    let cid = NEXT_CID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // An app device: count it, remember when it was last here, and leave when
+    // it is revoked.
+    struct DeviceGuard(Arc<AppCtl>, String);
+    impl Drop for DeviceGuard {
+        fn drop(&mut self) {
+            self.0.devices.presence(&self.1, false);
+            self.0.announce_devices();
+        }
+    }
+    let _app_device = grant.as_ref().map(|g| {
+        st.app.devices.presence(&g.id, true);
+        st.app.announce_devices();
+        DeviceGuard(st.app.clone(), g.id.clone())
+    });
+    let mut revoked = st.app.revoke.subscribe();
+    // Playdown keeps a folder watcher per device: tell it when this one leaves.
+    struct Gone(tokio::sync::mpsc::Sender<String>, u64);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(serde_json::json!({ "op": "client_gone", "cid": self.1 }).to_string());
+        }
+    }
+    let _gone = Gone(st.hub.to_bridge.clone(), cid);
 
     let (mut tx, mut rx) = {
         use futures_util_split::split_ws;
@@ -310,7 +425,8 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
         // page comes back by itself after a restart, also one that changed
         // --view-only or the version.
         "version": env!("CARGO_PKG_VERSION"),
-        "view_only": st.view_only,
+        "proto": PROTO,
+        "view_only": view_only,
         // The name this device is paired under; null on the link of this run.
         "device": device.as_ref().map(|d| d.name.as_str()),
     });
@@ -327,6 +443,16 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
         }
     }
 
+    let snap = st.hub.last_workspaces.lock().unwrap().clone();
+    if let Some(snap) = snap {
+        if tx.send_text(snap).await.is_err() {
+            return;
+        }
+    }
+    // Terminals this device has attached: only their output is sent to it
+    // (with three projects open, everything to everyone is a waste of battery).
+    let mut attached: std::collections::HashSet<String> = Default::default();
+
     // Chat-UI sessions this phone watches, released on every exit path.
     struct UiWatch(std::sync::Arc<crate::bridge::Hub>, std::collections::HashSet<String>);
     impl Drop for UiWatch {
@@ -339,8 +465,22 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
     let mut watching = UiWatch(st.hub.clone(), Default::default());
 
     let mut events = st.hub.events.subscribe();
+    let mut last_rx = Instant::now();
+    let mut idle_tick = tokio::time::interval(IDLE_CHECK);
     loop {
         tokio::select! {
+            // Revoked on the computer: close now. (Lagged = missed a message,
+            // so check the store instead of trusting the channel.)
+            _ = revoked.recv() => {
+                if let Some(g) = &grant {
+                    if !st.app.devices.exists(&g.id) { break; }
+                }
+            }
+            _ = idle_tick.tick() => {
+                // Free the viewer slot and every watch (the guards above run
+                // on this break) instead of waiting for a FIN that never comes.
+                if idle_expired(last_rx, Instant::now()) { break; }
+            }
             gone = removals.recv(), if watch_removals => {
                 use tokio::sync::broadcast::error::RecvError;
                 let mine = device.as_ref().map(|d| d.id.as_str()).unwrap_or("");
@@ -357,6 +497,9 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
             ev = events.recv() => {
                 match ev {
                     Ok(line) => {
+                        // An rpc answer is for one device only.
+                        if (line.contains("\"ev\":\"rpc_result\"") || line.contains("\"ev\":\"fs_change\"")) && !is_for(&line, cid) { continue; }
+                        if is_terminal_data(&line) && !term_id(&line).is_some_and(|i| attached.contains(i)) { continue; }
                         if tx.send_text(line).await.is_err() { break; }
                     }
                     // This phone fell behind and missed some updates: the
@@ -370,10 +513,47 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
                 }
             }
             msg = rx.next_msg() => {
-                let Some(Ok(Message::Text(text))) = msg else { break };
+                let Some(Ok(m)) = msg else { break };
+                last_rx = Instant::now(); // any frame proves the client is alive
+                let text = match m {
+                    Message::Text(t) => t,
+                    Message::Close(_) => break,
+                    // Ping/Pong frames (native clients) and binary: not requests.
+                    _ => continue,
+                };
                 let Ok(req) = serde_json::from_str::<serde_json::Value>(text.as_str()) else { continue };
                 match req["op"].as_str().unwrap_or("") {
-                    "sessions" | "attach" => {
+                    // Run an allowlisted command on the computer (files, meters).
+                    // The answer comes back as `rpc_result` with the same `rid`.
+                    "rpc" => {
+                        let rid = req["rid"].clone();
+                        let cmd = req["cmd"].as_str().unwrap_or("");
+                        if let Some(why) = rpc_refusal(cmd, text.len(), view_only) {
+                            let ev = serde_json::json!({ "ev": "rpc_result", "rid": rid, "ok": false, "error": why });
+                            if tx.send_text(ev.to_string()).await.is_err() { break; }
+                            continue;
+                        }
+                        // Our id, never the device's: it must not read another's answers.
+                        let mut fwd = req.clone();
+                        fwd["cid"] = serde_json::json!(cid);
+                        // Playdown refuses writes for this device too (second layer).
+                        fwd["ro"] = serde_json::json!(view_only);
+                        let _ = st.hub.to_bridge.send(fwd.to_string()).await;
+                    }
+                    // Heartbeat: lets the client tell a live link from a dead
+                    // one (a sleeping phone or a switched network keeps its
+                    // socket "open" for minutes).
+                    "ping" => {
+                        if tx.send_text("{\"ev\":\"pong\"}".to_string()).await.is_err() { break; }
+                    }
+                    "sessions" => {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
+                    "attach" => {
+                        if let Some(id) = ui_id(&req) {
+                            // Bounded: a client cannot grow this without limit.
+                            if attached.len() < 64 { attached.insert(id.to_string()); }
+                        }
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     // Watching a chat-UI session changes nothing on the
@@ -411,13 +591,13 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
                     // (A message may carry photos and files: bounded, not unlimited.)
                     "ui_send" | "ui_allow" | "ui_deny" | "ui_interrupt" | "ui_mode" | "ui_model"
                     | "ui_effort" | "ui_open"
-                        if !st.view_only && text.len() <= MAX_UI_REQUEST =>
+                        if !view_only && text.len() <= MAX_UI_REQUEST =>
                     {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     // Anything that mutates the desktop (typing, PTY reflow,
                     // tab management) is blocked for view-only watchers.
-                    "input" | "resize" | "open" | "close" if !st.view_only => {
+                    "input" | "resize" | "open" | "close" | "rename" if !view_only => {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     _ => {}
@@ -425,6 +605,28 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>) {
             }
         }
     }
+}
+
+/// Terminal bytes (live output, or the replay after `attach`).
+fn is_terminal_data(line: &str) -> bool {
+    // Keys come sorted (`data`, `ev`, `id`); base64 holds no quotes, so a plain
+    // search cannot be fooled by the payload.
+    line.contains("\"ev\":\"output\"") || line.contains("\"ev\":\"scrollback\"")
+}
+
+/// The session id of an `output`/`scrollback` line (`"id":"..."`, no escapes).
+fn term_id(line: &str) -> Option<&str> {
+    let i = line.find("\"id\":\"")? + 6;
+    let rest = &line[i..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Does this `rpc_result` line belong to device `cid`?
+fn is_for(line: &str, cid: u64) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v["cid"].as_u64())
+        == Some(cid)
 }
 
 /// Largest `ui_*` request forwarded (a message with attachments, base64).
@@ -599,8 +801,10 @@ mod tests {
         let ctl = Control::new(true, false, TOKEN.into(), devices, ready);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        let hub = crate::bridge::start(dir.join("no-bridge.sock").to_string_lossy().into_owned());
-        tokio::spawn(serve(listener, TOKEN.into(), hub, false, ctl.clone()));
+        let hub = crate::bridge::start(dir.join("no-bridge.sock").to_string_lossy().into_owned(), false);
+        let app = crate::app_ctl::Ctl::new(crate::app_devices::Devices::load(Some(dir.join("app-devices.json"))), hub.clone(), 0);
+        let _ = hub.ctl.set(app.clone());
+        tokio::spawn(serve(listener, TOKEN.into(), hub, false, ctl.clone(), app));
         Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }
     }
 
@@ -878,5 +1082,58 @@ mod tests {
         let first = hello(link).await;
         assert_eq!(first["device"], serde_json::Value::Null);
         assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_client_is_dropped_only_after_the_idle_limit() {
+        let t0 = Instant::now();
+        assert!(!idle_expired(t0, t0 + Duration::from_secs(44)));
+        assert!(idle_expired(t0, t0 + Duration::from_secs(46)));
+        // Clock oddities never underflow.
+        assert!(!idle_expired(t0 + Duration::from_secs(5), t0));
+    }
+
+    #[test]
+    fn rpc_is_allowlisted_and_writes_need_a_writable_device() {
+        assert_eq!(rpc_refusal("read_file", 100, true), None);
+        assert_eq!(rpc_refusal("write_file", 100, false), None);
+        assert_eq!(rpc_refusal("write_file", 100, true), Some("this device is view-only"));
+        assert_eq!(rpc_refusal("term_open", 100, false), Some("not available remotely"));
+        assert_eq!(rpc_refusal("", 100, false), Some("not available remotely"));
+        assert_eq!(rpc_refusal("read_file", MAX_RPC + 1, false), Some("request too large"));
+        // No command is both readable and writable.
+        assert!(RPC_READ.iter().all(|c| !RPC_WRITE.contains(c)));
+    }
+
+    #[test]
+    fn an_answer_goes_only_to_the_device_that_asked() {
+        let line = r#"{"cid":4,"ev":"rpc_result","ok":true,"result":1,"rid":9}"#;
+        assert!(is_for(line, 4));
+        assert!(!is_for(line, 5));
+        assert!(!is_for(r#"{"ev":"rpc_result","ok":true}"#, 4), "no cid: nobody");
+        assert!(!is_for("not json", 4));
+    }
+
+    #[test]
+    fn three_missed_pings_fit_inside_the_limit() {
+        // Clients ping every 15 s: two lost pings are tolerated, the third is not.
+        assert!(IDLE_LIMIT > Duration::from_secs(30) && IDLE_LIMIT <= Duration::from_secs(60));
+        assert!(IDLE_CHECK < IDLE_LIMIT);
+    }
+
+    #[test]
+    fn terminal_lines_are_recognised_whatever_the_key_order() {
+        let a = r#"{"data":"aGk=","ev":"output","id":"t1"}"#;
+        let b = r#"{"ev":"scrollback","id":"t2","data":"aGk="}"#;
+        assert!(is_terminal_data(a) && is_terminal_data(b));
+        assert_eq!(term_id(a), Some("t1"));
+        assert_eq!(term_id(b), Some("t2"));
+        assert!(!is_terminal_data(r#"{"ev":"sessions","sessions":[{"id":"t1"}]}"#));
+        assert!(!is_terminal_data(r#"{"ev":"workspaces","workspaces":[]}"#));
     }
 }

@@ -5,6 +5,9 @@
 //! session tabs with agent status, live output, and input — protected by a
 //! per-run token (QR printed on startup).
 
+mod app_ctl;
+mod app_devices;
+mod app_pairing;
 mod bridge;
 mod control;
 mod devices;
@@ -32,6 +35,7 @@ fn help() -> ! {
          --https                 Also answer on https://<machine>.<tailnet>.ts.net, set up\n                          \
          through Tailscale Serve (it stays set up after exit)\n  \
          --https-off             Remove that HTTPS address from Tailscale, then exit\n  \
+         --app-devices <PATH>    Where devices paired from the Playdown app are kept (default: ~/.playdown/app-devices.json)\n  \
          --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)\n  \
          --json                  Print a machine-readable ready line (for supervisors),\n                          \
          then one whenever the addresses, the HTTPS address, pairing\n                          \
@@ -69,6 +73,19 @@ pub(crate) fn tailscale_ips() -> Vec<std::net::IpAddr> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `ip:port` for every way a device can reach us, Tailscale first.
+pub(crate) fn host_addrs(port: u16) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> =
+        tailscale_ips().into_iter().map(|ip| (format!("{ip}:{port}"), "tailscale".to_string())).collect();
+    if let Ok(ip) = local_ip_address::local_ip() {
+        let a = format!("{ip}:{port}");
+        if !out.iter().any(|(x, _)| *x == a) {
+            out.push((a, "lan".into()));
+        }
+    }
+    out
 }
 
 pub(crate) fn qr_art(url: &str) -> Option<String> {
@@ -134,6 +151,7 @@ async fn main() {
     let mut https_on = false;
     let mut https_off = false;
     let mut devices_path: Option<String> = None;
+    let mut app_devices_path: Option<String> = None;
     let mut parent_pid: Option<u32> = None;
     let mut tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
     let mut tg_chat = std::env::var("TELEGRAM_CHAT_ID").ok();
@@ -149,6 +167,7 @@ async fn main() {
             "--https" => https_on = true,
             "--https-off" => https_off = true,
             "--devices" => devices_path = args.next(),
+            "--app-devices" => app_devices_path = args.next(),
             "--parent-pid" => parent_pid = args.next().and_then(|v| v.parse().ok()),
             "--telegram" => tg_token = args.next(),
             "--telegram-chat" => tg_chat = args.next(),
@@ -221,7 +240,15 @@ async fn main() {
     // a full page of output that looks like a successful start.
     let listener = web::bind(port).await;
 
-    let hub = bridge::start(socket_path.clone());
+    let hub = bridge::start(socket_path.clone(), view_only);
+    // Devices paired from the Playdown mobile app (separate from the browser
+    // devices below): `app_ctl` speaks to the desktop over the bridge socket.
+    let app_devices_path = app_devices_path.unwrap_or_else(|| {
+        format!("{}/.playdown/app-devices.json", std::env::var("HOME").unwrap_or_default())
+    });
+    let app_ctl = app_ctl::Ctl::new(app_devices::Devices::load(Some(app_devices_path.into())), hub.clone(), port);
+    let _ = hub.ctl.set(app_ctl.clone());
+    app_ctl.announce_devices();
 
     if let Some(token) = tg_token.filter(|t| !t.is_empty()) {
         telegram::start(
@@ -310,5 +337,5 @@ async fn main() {
         tokio::spawn(keep_https(port, ctl.clone(), tailscale_up));
     }
 
-    web::serve(listener, token, hub, view_only, ctl).await;
+    web::serve(listener, token, hub, view_only, ctl, app_ctl).await;
 }
