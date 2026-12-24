@@ -40,7 +40,68 @@ const ICON_MASKABLE: &[u8] = include_bytes!("../assets/icons/icon-maskable-512.p
 const COOKIE: &str = "__Host-playdown_device";
 /// What an app can expect of this companion, in `/info` and in `hello`.
 /// 1: pairing by token, and the terminal and chat messages the page uses.
-pub const PROTO: u32 = 1;
+/// 2: also `rpc` (Playdown's file and meter commands, answered by
+///    `rpc_result`), `workspaces`, and terminal output only for the sessions
+///    a connection attached.
+pub const PROTO: u32 = 2;
+
+/// The `rpc` commands an app may send, by what they do. Playdown holds the
+/// same list (src-tauri/src/rpc.rs) and checks again: this one stops a
+/// request early, and keeps a look-only device from writing even if that
+/// side had a bug.
+const RPC_READ: &[&str] = &[
+    "list_dir_tree", "is_dir", "read_file", "fs_read_stamped", "read_image_data_url",
+    "search_in_files", "is_git_repo", "git_head_content", "sys_sample", "top_processes",
+    "agent_meters", "agent_usage", "agent_providers", "default_shell", "fs_watch", "fs_unwatch",
+];
+const RPC_WRITE: &[&str] = &[
+    "write_file", "fs_write_stamped", "create_file", "create_dir", "rename_path", "delete_path",
+    "kill_process", "workspace_open", "import_file",
+];
+
+/// Largest `rpc` request forwarded (a saved file travels inside one).
+const MAX_RPC: usize = 16 * 1024 * 1024;
+
+/// Why an `rpc` request is refused here, if it is.
+fn rpc_refusal(cmd: &str, len: usize, view_only: bool) -> Option<&'static str> {
+    if len > MAX_RPC {
+        Some("request too large")
+    } else if RPC_READ.contains(&cmd) {
+        None
+    } else if RPC_WRITE.contains(&cmd) {
+        view_only.then_some("this device is view-only")
+    } else {
+        Some("not available remotely")
+    }
+}
+
+/// A connection that sent nothing for this long is gone: a phone that fell
+/// asleep or lost its network never says goodbye. The page and the app ask
+/// "still there?" every 10 to 15 seconds, so this is three of those missed.
+/// Until then it would count as a viewer and hold the terminal it last sized.
+const IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn idle_expired(last_heard: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(last_heard) > IDLE_LIMIT
+}
+
+/// Terminals one connection can have open at once. Far above what a device
+/// shows; opening one more starts the list over.
+const ATTACHED_MOST: usize = 64;
+
+/// Terminal bytes: live output, or the replay after `attach`. Base64 holds
+/// no quote, so the payload cannot make another line look like these.
+fn is_terminal_data(line: &str) -> bool {
+    line.contains("\"ev\":\"output\"") || line.contains("\"ev\":\"scrollback\"")
+}
+
+/// The session of an `output` or `scrollback` line.
+fn term_id(line: &str) -> Option<&str> {
+    let at = line.find("\"id\":\"")? + 6;
+    let rest = &line[at..];
+    Some(&rest[..rest.find('"')?])
+}
 /// How long an app that asks to be let in waits for a person's answer.
 const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 /// 400 days, the longest a browser keeps a cookie. Renewed on every visit.
@@ -407,10 +468,14 @@ pub(crate) fn same_secret(given: &str, expected: &str) -> bool {
 
 /// Lets the page tell a wrong token (a link from an earlier run - the token
 /// changes on every start) apart from an unreachable server: a refused
-/// WebSocket looks the same either way.
+/// WebSocket looks the same either way. An app asks with its own token
+/// (`dt`) to tell "removed" from "cannot be reached".
 async fn auth(Query(q): Query<HashMap<String, String>>, State(st): State<AppState>) -> StatusCode {
-    let given = q.get("token").map(String::as_str).unwrap_or("");
-    if same_secret(given, &st.token) {
+    let known = match q.get("dt") {
+        Some(dt) => st.ctl.devices.verify(dt).is_some_and(|d| d.kind == Kind::App),
+        None => same_secret(q.get("token").map(String::as_str).unwrap_or(""), &st.token),
+    };
+    if known {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED
@@ -481,6 +546,17 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
     st.hub.report_viewers();
     let _viewer = ViewerGuard(st.hub.clone());
 
+    // An app may ask Playdown for files and meters (`rpc`). The page never
+    // does, so a browser has no way to: not on the link of this run, not as a
+    // paired device. Held to the end: dropping it tells Playdown the app left.
+    let (asker, mut answers) = match device.as_ref().filter(|d| d.kind == Kind::App) {
+        Some(_) => {
+            let (asker, answers) = st.hub.asker();
+            (Some(asker), Some(answers))
+        }
+        None => (None, None),
+    };
+
     let (mut tx, mut rx) = {
         use futures_util_split::split_ws;
         split_ws(socket)
@@ -515,6 +591,18 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
         }
     }
 
+    // The open windows of Playdown, for an app that shows projects.
+    let snap = st.hub.last_workspaces.lock().unwrap().clone();
+    if let Some(snap) = snap {
+        if tx.send_text(snap).await.is_err() {
+            return;
+        }
+    }
+    // Terminals this connection opened: only their output is sent to it.
+    // With several projects open, everything to everyone costs a phone its
+    // battery for bytes it never shows.
+    let mut attached: std::collections::HashSet<String> = Default::default();
+
     // Chat-UI sessions this phone watches, released on every exit path.
     struct UiWatch(std::sync::Arc<crate::bridge::Hub>, std::collections::HashSet<String>);
     impl Drop for UiWatch {
@@ -527,8 +615,26 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
     let mut watching = UiWatch(st.hub.clone(), Default::default());
 
     let mut events = st.hub.events.subscribe();
+    let mut last_heard = std::time::Instant::now();
+    let mut idle = tokio::time::interval(IDLE_CHECK);
     loop {
         tokio::select! {
+            // Silent for too long: gone without a goodbye. Leaving here runs
+            // the guards above, so the viewer count, the watches and the
+            // device's "online" are let go now, not when the network notices.
+            _ = idle.tick() => {
+                if idle_expired(last_heard, std::time::Instant::now()) { break; }
+            }
+            // What Playdown answered to this app, and to no other.
+            answer = async {
+                match answers.as_mut() {
+                    Some(waiting) => waiting.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(line) = answer else { break };
+                if tx.send_text(line).await.is_err() { break; }
+            }
             gone = removals.recv(), if watch_removals => {
                 use tokio::sync::broadcast::error::RecvError;
                 let mine = device.as_ref().map(|d| d.id.as_str()).unwrap_or("");
@@ -545,6 +651,9 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
             ev = events.recv() => {
                 match ev {
                     Ok(line) => {
+                        if is_terminal_data(&line) && !term_id(&line).is_some_and(|id| attached.contains(id)) {
+                            continue;
+                        }
                         if tx.send_text(line).await.is_err() { break; }
                     }
                     // This phone fell behind and missed some updates: the
@@ -558,15 +667,53 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                 }
             }
             msg = rx.next_msg() => {
-                let Some(Ok(Message::Text(text))) = msg else { break };
-                let Ok(req) = serde_json::from_str::<serde_json::Value>(text.as_str()) else { continue };
-                match req["op"].as_str().unwrap_or("") {
-                    // An app asks whether we are still there (the page asks
-                    // over a request of its own).
+                let Some(Ok(msg)) = msg else { break };
+                // Anything at all says the other side is alive.
+                last_heard = std::time::Instant::now();
+                let text = match msg {
+                    Message::Text(text) => text,
+                    Message::Close(_) => break,
+                    // Ping and pong frames of a native client, and bytes: no request.
+                    _ => continue,
+                };
+                let Ok(mut req) = serde_json::from_str::<serde_json::Value>(text.as_str()) else { continue };
+                let op = req["op"].as_str().unwrap_or("").to_string();
+                match op.as_str() {
+                    // "Still there?" The answer is also how the page and an
+                    // app find out that the computer went to sleep.
                     "ping" => {
                         if tx.send_text(r#"{"ev":"pong"}"#.to_string()).await.is_err() { break; }
                     }
-                    "sessions" | "attach" => {
+                    // One of Playdown's file or meter commands, for an app.
+                    // The answer comes back as `rpc_result` with the same `rid`.
+                    "rpc" => {
+                        let why = match &asker {
+                            None => Some("not available on this connection"),
+                            Some(_) => rpc_refusal(req["cmd"].as_str().unwrap_or(""), text.len(), view_only)
+                                // Said now: a request that waits for Playdown would never be answered.
+                                .or_else(|| (!*st.hub.connected.lock().unwrap()).then_some("Playdown is not running")),
+                        };
+                        let Some(asker) = asker.as_ref().filter(|_| why.is_none()) else {
+                            let no = json!({ "ev": "rpc_result", "rid": req["rid"], "ok": false, "error": why });
+                            if tx.send_text(no.to_string()).await.is_err() { break; }
+                            continue;
+                        };
+                        // Ours, never the device's: which connection gets the
+                        // answer, and whether it may write.
+                        req["cid"] = json!(asker.cid);
+                        req["ro"] = json!(view_only);
+                        let _ = st.hub.to_bridge.send(req.to_string()).await;
+                    }
+                    "sessions" => {
+                        let _ = st.hub.to_bridge.send(text.to_string()).await;
+                    }
+                    "attach" => {
+                        if let Some(id) = ui_id(&req) {
+                            if attached.len() >= ATTACHED_MOST {
+                                attached.clear();
+                            }
+                            attached.insert(id.to_string());
+                        }
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     // Watching a chat-UI session changes nothing on the
@@ -610,7 +757,7 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     }
                     // Anything that mutates the desktop (typing, PTY reflow,
                     // tab management) is blocked for view-only watchers.
-                    "input" | "resize" | "open" | "close" if !view_only => {
+                    "input" | "resize" | "open" | "close" | "rename" if !view_only => {
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     _ => {}
@@ -689,7 +836,7 @@ mod tests {
     use super::*;
     use crate::devices::Devices;
     use crate::https;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -782,19 +929,88 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+    /// A companion with no Playdown at the other end of the bridge.
     async fn server() -> Server {
+        serve_test(false, false).await.0
+    }
+
+    /// `playdown`: the bridge socket is there before the companion looks for
+    /// it, so it connects at once; the listener is ours to answer on.
+    async fn serve_test(view_only: bool, playdown: bool) -> (Server, Option<tokio::net::UnixListener>) {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("playdown-remote-test-web-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let devices = Devices::load(dir.join("remote-devices.json"));
         let ready = https::State::Ready { url: "https://mac.tail1234.ts.net/".into() };
         let ctl = Control::new(true, false, TOKEN.into(), 7423, devices, ready);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        let hub = crate::bridge::start(dir.join("no-bridge.sock").to_string_lossy().into_owned());
-        tokio::spawn(serve(listener, TOKEN.into(), hub, false, ctl.clone()));
-        Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }
+        // A short name: a socket path has room for about a hundred bytes.
+        let socket = dir.join("b.sock");
+        let bridge = playdown.then(|| tokio::net::UnixListener::bind(&socket).unwrap());
+        let hub = crate::bridge::start(socket.to_string_lossy().into_owned(), view_only);
+        tokio::spawn(serve(listener, TOKEN.into(), hub, view_only, ctl.clone()));
+        (Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }, bridge)
+    }
+
+    /// Playdown, at the other end of the bridge socket.
+    struct Playdown {
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl Playdown {
+        /// The next line the companion sends, whatever it is.
+        async fn line(&mut self) -> serde_json::Value {
+            let wait = std::time::Duration::from_secs(5);
+            let line = tokio::time::timeout(wait, self.lines.next_line()).await.expect("a line from the companion");
+            serde_json::from_str(&line.unwrap().unwrap()).unwrap()
+        }
+
+        /// The next line with this `op`. What comes before it is skipped.
+        async fn next(&mut self, op: &str) -> serde_json::Value {
+            loop {
+                let line = self.line().await;
+                if line["op"] == op {
+                    return line;
+                }
+            }
+        }
+
+        async fn say(&mut self, line: serde_json::Value) {
+            self.write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+    }
+
+    async fn server_and_playdown(view_only: bool) -> (Server, Playdown) {
+        let (s, bridge) = serve_test(view_only, true).await;
+        let wait = std::time::Duration::from_secs(5);
+        let (stream, _) = tokio::time::timeout(wait, bridge.unwrap().accept()).await.expect("the companion connects").unwrap();
+        let (read, write) = stream.into_split();
+        (s, Playdown { lines: tokio::io::BufReader::new(read).lines(), write })
+    }
+
+    /// Send one text frame as a client does. A client's frame is masked; a
+    /// mask of zeros leaves the text as it is.
+    async fn say(stream: &mut tokio::net::TcpStream, line: serde_json::Value) {
+        let text = line.to_string();
+        let mut frame = vec![0x81];
+        if text.len() < 126 {
+            frame.push(0x80 | text.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(text.as_bytes());
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    /// The next frame, when one comes within a moment.
+    async fn frame_soon(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+        tokio::time::timeout(std::time::Duration::from_millis(400), first_frame(stream)).await.ok()
     }
 
     impl Server {
@@ -1297,12 +1513,230 @@ mod tests {
         let s = server().await;
         let (_, mut socket) = s.ws(&format!("/ws?token={TOKEN}"), &[]).await;
         assert_eq!(first_frame(&mut socket).await["ev"], "hello");
-        // A client's frame is masked; a mask of zeros leaves the text as it is.
-        let text = br#"{"op":"ping"}"#;
-        let mut frame = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
-        frame.extend_from_slice(text);
-        socket.write_all(&frame).await.unwrap();
+        say(&mut socket, json!({ "op": "ping" })).await;
         assert_eq!(first_frame(&mut socket).await, json!({ "ev": "pong" }));
+    }
+
+    impl Server {
+        /// Pair an app that may do this much, and return its token.
+        async fn app(&self, access: Access) -> String {
+            self.open_pairing();
+            let (status, body) = self.ask_and_answer(&self.app_code(), true, access).await;
+            assert_eq!(status, 200, "{body}");
+            body["token"].as_str().unwrap().to_string()
+        }
+
+        /// An open connection, past its `hello`.
+        async fn connected(&self, path: &str, extra: &[(&str, &str)]) -> tokio::net::TcpStream {
+            let (status, mut socket) = self.ws(path, extra).await;
+            assert_eq!(status, 101, "{path}");
+            assert_eq!(first_frame(&mut socket).await["ev"], "hello");
+            socket
+        }
+    }
+
+    #[tokio::test]
+    async fn playdown_is_told_that_apps_may_ask_and_whether_anyone_may_write() {
+        for view_only in [false, true] {
+            let (_s, mut playdown) = server_and_playdown(view_only).await;
+            let hello = playdown.next("hello").await;
+            assert_eq!(hello["caps"], json!(["claude-ui", "rpc"]));
+            assert_eq!(hello["view_only"], view_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_app_asks_playdown_is_answered_to_it_alone() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut full = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let mut looks = s.connected(&format!("/ws?dt={}", s.app(Access::View).await), &[]).await;
+
+        // Whose it is and what it may do is ours to say, never the device's.
+        say(&mut full, json!({ "op": "rpc", "rid": 7, "cmd": "read_file", "args": { "path": "/p/a.txt" }, "cid": 999, "ro": true })).await;
+        let asked = playdown.next("rpc").await;
+        assert_eq!((&asked["rid"], &asked["cmd"], &asked["args"]["path"]), (&json!(7), &json!("read_file"), &json!("/p/a.txt")));
+        assert_eq!(asked["ro"], false, "it may do everything");
+        let full_id = asked["cid"].as_u64().unwrap();
+        assert_ne!(full_id, 999);
+
+        say(&mut looks, json!({ "op": "rpc", "rid": 8, "cmd": "read_file", "args": { "path": "/p/a.txt" }, "ro": false })).await;
+        let asked = playdown.next("rpc").await;
+        assert_eq!(asked["ro"], true, "it may look only, whatever it says");
+        let looks_id = asked["cid"].as_u64().unwrap();
+        assert_ne!(looks_id, full_id);
+
+        // The answer goes to the one that asked.
+        let answer = json!({ "cid": full_id, "ev": "rpc_result", "ok": true, "result": "hello", "rid": 7 });
+        playdown.say(answer.clone()).await;
+        assert_eq!(first_frame(&mut full).await, answer);
+        assert_eq!(frame_soon(&mut looks).await, None);
+        // So does a change in the folder it watches, also when the keys come in another order.
+        playdown.say(json!({ "ev": "fs_change", "paths": ["/p/a.txt"], "cid": looks_id })).await;
+        assert_eq!(first_frame(&mut looks).await["paths"], json!(["/p/a.txt"]));
+        assert_eq!(frame_soon(&mut full).await, None);
+        // An answer that names nobody, or somebody who is not there, reaches nobody.
+        playdown.say(json!({ "ev": "rpc_result", "ok": true, "result": "x", "rid": 7 })).await;
+        playdown.say(json!({ "cid": 424242, "ev": "rpc_result", "ok": true, "result": "x", "rid": 7 })).await;
+        assert_eq!(frame_soon(&mut full).await, None);
+        assert_eq!(frame_soon(&mut looks).await, None);
+
+        // Refused here, without a word to Playdown: a write from a device
+        // that looks only, and a command that is not on the list.
+        say(&mut looks, json!({ "op": "rpc", "rid": 9, "cmd": "write_file", "args": { "path": "/p/a.txt", "contents": "x" } })).await;
+        assert_eq!(first_frame(&mut looks).await, json!({ "ev": "rpc_result", "rid": 9, "ok": false, "error": "this device is view-only" }));
+        say(&mut full, json!({ "op": "rpc", "rid": 10, "cmd": "term_open", "args": {} })).await;
+        assert_eq!(first_frame(&mut full).await, json!({ "ev": "rpc_result", "rid": 10, "ok": false, "error": "not available remotely" }));
+        // The one that may write, may.
+        say(&mut full, json!({ "op": "rpc", "rid": 11, "cmd": "write_file", "args": { "path": "/p/a.txt", "contents": "x" } })).await;
+        let next = playdown.line().await;
+        assert_eq!((&next["op"], &next["rid"], &next["ro"]), (&json!("rpc"), &json!(11), &json!(false)), "the two refused ones never arrived");
+
+        // It leaves: Playdown is told, so the folder it watched is let go.
+        drop(full);
+        assert_eq!(playdown.next("client_gone").await["cid"], full_id);
+    }
+
+    #[tokio::test]
+    async fn a_browser_cannot_ask_playdown_for_files() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let cookie = s.pair("iPhone").await;
+        let origin = s.origin();
+        let mut link = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        let mut paired = s.connected("/ws", &[("X-Forwarded-Proto", "https"), ("Origin", &origin), ("Cookie", &cookie)]).await;
+        for socket in [&mut link, &mut paired] {
+            say(socket, json!({ "op": "rpc", "rid": 1, "cmd": "read_file", "args": { "path": "/etc/hosts" } })).await;
+            let no = json!({ "ev": "rpc_result", "rid": 1, "ok": false, "error": "not available on this connection" });
+            assert_eq!(first_frame(socket).await, no);
+        }
+        // Nothing of it reached Playdown: the next thing it hears is this.
+        say(&mut link, json!({ "op": "sessions" })).await;
+        loop {
+            let line = playdown.line().await;
+            assert_ne!(line["op"], "rpc");
+            if line["op"] == "sessions" {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_playdown_an_app_is_told_so_at_once() {
+        let s = server().await;
+        let mut app = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        say(&mut app, json!({ "op": "rpc", "rid": 3, "cmd": "read_file", "args": { "path": "/p/a.txt" } })).await;
+        assert_eq!(first_frame(&mut app).await, json!({ "ev": "rpc_result", "rid": 3, "ok": false, "error": "Playdown is not running" }));
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_shown_only_to_those_who_opened_it() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut one = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        let mut other = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        say(&mut one, json!({ "op": "attach", "id": "t1" })).await;
+        assert_eq!(playdown.next("attach").await["id"], "t1");
+
+        let replay = json!({ "data": "aGk=", "ev": "scrollback", "id": "t1" });
+        let output = json!({ "data": "aGk=", "ev": "output", "id": "t1" });
+        playdown.say(replay.clone()).await;
+        playdown.say(output.clone()).await;
+        // A terminal nobody here opened.
+        playdown.say(json!({ "data": "aGk=", "ev": "output", "id": "t2" })).await;
+        assert_eq!(first_frame(&mut one).await, replay);
+        assert_eq!(first_frame(&mut one).await, output);
+        assert_eq!(frame_soon(&mut one).await, None);
+        assert_eq!(frame_soon(&mut other).await, None);
+
+        // What is for everyone still reaches everyone, and a newcomer gets
+        // the latest of both lists right after its hello.
+        let sessions = json!({ "ev": "sessions", "sessions": [{ "id": "t1", "label": "zsh", "status": "idle" }] });
+        let windows = json!({ "ev": "workspaces", "workspaces": [{ "ws": "main", "root": "/p", "name": "p", "open": true }] });
+        playdown.say(sessions.clone()).await;
+        playdown.say(windows.clone()).await;
+        for socket in [&mut one, &mut other] {
+            assert_eq!(first_frame(socket).await, sessions);
+            assert_eq!(first_frame(socket).await, windows);
+        }
+        let mut late = s.connected(&format!("/ws?token={TOKEN}"), &[]).await;
+        assert_eq!(first_frame(&mut late).await, sessions);
+        assert_eq!(first_frame(&mut late).await, windows);
+    }
+
+    #[tokio::test]
+    async fn naming_a_tab_is_for_those_who_may_type() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut looks = s.connected(&format!("/ws?dt={}", s.app(Access::View).await), &[]).await;
+        let mut full = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        say(&mut looks, json!({ "op": "rename", "id": "t1", "name": "not mine to name" })).await;
+        say(&mut looks, json!({ "op": "sessions" })).await;
+        say(&mut full, json!({ "op": "rename", "id": "t1", "name": "build" })).await;
+        let mut names = Vec::new();
+        loop {
+            let line = playdown.line().await;
+            if line["op"] == "rename" {
+                names.push(line["name"].as_str().unwrap().to_string());
+                break;
+            }
+        }
+        assert_eq!(names, ["build"]);
+    }
+
+    #[tokio::test]
+    async fn an_app_can_ask_whether_it_is_still_paired() {
+        let s = server().await;
+        let token = s.app(Access::View).await;
+        let cookie = s.pair("iPhone").await;
+        let status = |query: String| {
+            let request = s.http.get(format!("{}/auth?{query}", s.base)).send();
+            async move { request.await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(format!("dt={token}")).await, 204);
+        assert_eq!(status("dt=0000".into()).await, 401);
+        assert_eq!(status("dt=".into()).await, 401);
+        // A browser's secret is no app token, here as on the socket.
+        let secret = cookie.split('=').nth(1).unwrap();
+        assert_eq!(status(format!("dt={secret}")).await, 401);
+        // A wrong `dt` is not made good by the link's token beside it.
+        assert_eq!(status(format!("dt=0000&token={TOKEN}")).await, 401);
+        assert_eq!(status(format!("token={TOKEN}")).await, 204);
+        let id = s.ctl.devices.snapshot().iter().find(|d| d.kind == Kind::App).unwrap().id.clone();
+        s.ctl.run(crate::control::Command::Revoke(id));
+        assert_eq!(status(format!("dt={token}")).await, 401);
+    }
+
+    #[test]
+    fn a_silent_connection_is_let_go_after_three_missed_questions() {
+        let t0 = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        assert!(!idle_expired(t0, t0 + secs(44)));
+        assert!(idle_expired(t0, t0 + secs(46)));
+        // A clock that steps back does not close anything.
+        assert!(!idle_expired(t0 + secs(5), t0));
+        // The page asks every 10 seconds and an app every 15: three fit.
+        assert!(IDLE_LIMIT >= secs(45) && IDLE_CHECK < IDLE_LIMIT);
+    }
+
+    #[test]
+    fn only_listed_commands_pass_and_writing_needs_a_device_that_may() {
+        assert_eq!(rpc_refusal("read_file", 100, true), None);
+        assert_eq!(rpc_refusal("write_file", 100, false), None);
+        assert_eq!(rpc_refusal("write_file", 100, true), Some("this device is view-only"));
+        assert_eq!(rpc_refusal("workspace_open", 100, true), Some("this device is view-only"));
+        assert_eq!(rpc_refusal("term_open", 100, false), Some("not available remotely"));
+        assert_eq!(rpc_refusal("", 100, false), Some("not available remotely"));
+        assert_eq!(rpc_refusal("read_file", MAX_RPC + 1, false), Some("request too large"));
+        assert!(RPC_READ.iter().all(|c| !RPC_WRITE.contains(c)), "nothing is both");
+    }
+
+    #[test]
+    fn terminal_lines_are_told_apart_whatever_the_order_of_their_keys() {
+        let sorted = r#"{"data":"aGk=","ev":"output","id":"t1"}"#;
+        let other = r#"{"ev":"scrollback","id":"t2","data":"aGk="}"#;
+        assert!(is_terminal_data(sorted) && is_terminal_data(other));
+        assert_eq!((term_id(sorted), term_id(other)), (Some("t1"), Some("t2")));
+        assert!(!is_terminal_data(r#"{"ev":"sessions","sessions":[{"id":"t1"}]}"#));
+        assert!(!is_terminal_data(r#"{"ev":"workspaces","workspaces":[]}"#));
+        // Words in a chat cannot pass for one: a quote inside a text is escaped.
+        assert!(!is_terminal_data(r#"{"ev":"ui","id":"c1","turns":[{"u":"\"ev\":\"output\""}]}"#));
     }
 
     #[test]

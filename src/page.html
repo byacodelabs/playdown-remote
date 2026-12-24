@@ -3352,11 +3352,49 @@
   // device has been quiet for a while, the computer is asked over a request
   // of its own (a long transfer on the connection must not look like
   // silence). Two of those unanswered, and the connection is taken for lost.
-  const QUIET = 15000;
-  let quietTimer = 0;
+  //
+  // The page also asks "still there?" on the connection itself, every 10
+  // seconds. The answer keeps a healthy connection from ever looking quiet,
+  // and the asking tells the computer that this page is alive: it lets go of
+  // a connection it has not heard from for 45 seconds (a phone that fell
+  // asleep), so that phone stops counting as a viewer and frees the terminal
+  // it last sized.
+  const QUIET = 15000, ASK_EVERY = 10000;
+  let quietTimer = 0, askTimer = 0;
   function heard(sock) {
     clearTimeout(quietTimer);
-    if (way === "device" && ws === sock) quietTimer = setTimeout(() => stillThere(sock, 1), QUIET);
+    if (ws !== sock) return;
+    // The link of this run has no request to ask with: a connection that
+    // stays silent through three questions is opened again.
+    quietTimer = way === "device"
+      ? setTimeout(() => stillThere(sock, 1), QUIET)
+      : setTimeout(() => reopen(sock), 3 * ASK_EVERY);
+  }
+  function keepAsking(sock) {
+    clearInterval(askTimer);
+    askTimer = setInterval(() => {
+      if (ws === sock && sock.readyState === 1) sock.send('{"op":"ping"}');
+    }, ASK_EVERY);
+  }
+  // Close a silent connection the way the browser would have, so that what
+  // follows a closed connection follows here too.
+  function reopen(sock) {
+    if (ws !== sock) return;
+    const closed = sock.onclose;
+    sock.onopen = sock.onclose = sock.onmessage = null;
+    try { sock.close(); } catch (e) { /* already closed */ }
+    if (closed) closed();
+  }
+  // Not on screen: wait until it is. A connection nobody looks at is let go
+  // by the computer after 45 seconds; opening it again each time would only
+  // keep the phone awake.
+  function whenSeen(then) {
+    if (!document.hidden) return then();
+    document.addEventListener("visibilitychange", function seen() {
+      if (document.hidden) return;
+      document.removeEventListener("visibilitychange", seen);
+      then();
+    });
   }
   async function stillThere(sock, more) {
     clearTimeout(quietTimer);
@@ -3374,7 +3412,7 @@
     if (ws !== sock) return;
     sock.onopen = sock.onclose = sock.onmessage = null;
     try { sock.close(); } catch (e) { /* already closed */ }
-    clearTimeout(quietTimer);
+    clearTimeout(quietTimer); clearInterval(askTimer);
     $("conn").classList.remove("up");
     // It did not answer more than once: say so now, not after one more try.
     gate = "unreachable";
@@ -3396,16 +3434,23 @@
     // connection that does not open is not waited for forever either.
     const opening = way === "device" ? setTimeout(() => { if (sock.readyState === 0) lost(sock); }, 8000) : 0;
     ws.onopen = () => {
-      clearTimeout(opening); heard(sock);
+      clearTimeout(opening); heard(sock); keepAsking(sock);
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
       // A dropped connection forgets what we watched: ask for the whole chat again.
       if (view === "chat" && chat.id) { chat.wait = true; chat.asked = {}; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
+      // A terminal is sent only to a connection that opened it, and this
+      // one is new: start it over from the replay.
+      if (view === "term" && current && term) {
+        term.reset();
+        ws.send(JSON.stringify({ op: "attach", id: current }));
+        sendResize();
+      }
     };
     ws.onclose = async () => {
-      clearTimeout(opening); clearTimeout(quietTimer);
+      clearTimeout(opening); clearTimeout(quietTimer); clearInterval(askTimer);
       $("conn").classList.remove("up");
       // A paired device asks the computer first: it may have been removed there.
-      if (way === "device") { enterSoon(); return; }
+      if (way === "device") { whenSeen(enterSoon); return; }
       // Refused before it ever opened: either the server is down (keep
       // retrying) or this link is from an earlier run - the token changes on
       // every start, so retrying would spin on "Connecting…" forever.
@@ -3417,12 +3462,13 @@
           return showExpired();
         }
       }
-      setTimeout(connect, 2000);
+      whenSeen(() => setTimeout(connect, 2000));
     };
     ws.onmessage = (m) => {
       heard(sock);
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
+      if (ev.ev === "pong") return; // the answer to "still there?": hearing it was the point
       if (ev.ev === "hello") {
         if (stalePage(ev.version, ev.view_only)) return;
         tsHost = ev.tailscale || "";

@@ -318,6 +318,16 @@ This is pattern matching, not a guarantee:
   can change the traffic can take it. Over Tailscale all of it is encrypted.
 - **What a device may do** is kept per device. One that may look only gets the
   page without keys and its input is refused by the companion, not just hidden.
+- **Files and meters for an app** (`rpc`): an app can ask Playdown for a fixed
+  list of commands: list and read files, save them, search, meters and
+  processes. A browser cannot, on the link or as a paired device. An app that
+  may look only cannot write, and reads only inside the folders that are open
+  in Playdown; both the companion and Playdown check. An app that may do
+  everything is not held to those folders: it can type in a terminal, which
+  reaches every file anyway. So on Wi-Fi, where the key can be read by others
+  on the network, pair an app to look only or not at all.
+- **A device that went silent** is let go after 45 seconds: it no longer
+  counts as connected and frees the terminal it last sized.
 - **The app's copy on the phone** holds the page and its scripts, the same for
   everyone: no key, no session list, no terminal output. It exists on the
   HTTPS address only.
@@ -364,11 +374,12 @@ What a native app needs to pair and to connect. The port is the companion's
 **`GET /info`** needs no key and tells nothing secret:
 
 ```json
-{ "name": "my-mac", "proto": 1, "version": "0.7.0", "pairing": true }
+{ "name": "my-mac", "proto": 2, "version": "0.7.0", "pairing": true }
 ```
 
 `pairing` is `true` while pairing is open. `proto` is the protocol number of
-the WebSocket below.
+the WebSocket below: 1 has terminals and Claude chats as the page uses them,
+2 adds `rpc`, `workspaces`, and terminal output only for attached sessions.
 
 **`POST /pair`** asks to be let in. The body is JSON of at most 4096 bytes:
 
@@ -407,10 +418,34 @@ playdown://pair?c=K7Q2-9XMF&a=100.88.14.7%3A7423&a=192.168.1.20%3A7423&n=my-mac
 **`GET /ws?dt=<token>`** opens the WebSocket of the [bridge
 protocol](https://github.com/z-alamsyah/playdown/blob/main/BRIDGE_PROTOCOL.md),
 as the page uses it. Status 401 means the device was removed: pair again, do
-not retry. The first frame is `hello`, which carries `proto` and `view_only`
-for this device. `{"op":"ping"}` is answered with `{"ev":"pong"}`. When what
-the device may do is changed on the computer, its connection is closed:
-connect again and read `hello`.
+not retry. `GET /auth?dt=<token>` asks the same without opening anything:
+204 for a paired app, 401 for a removed one. The first frame is `hello`, which
+carries `proto`, `version` and `view_only` for this device. When what the
+device may do is changed on the computer, its connection is closed: connect
+again and read `hello`.
+
+- **Stay heard.** Send something at least every 15 seconds:
+  `{"op":"ping"}` is answered with `{"ev":"pong"}`, and a WebSocket ping
+  frame counts too. A connection that sent nothing for 45 seconds is closed.
+  No `pong` for a while means the computer is asleep or out of reach.
+- **Lists.** After `hello` come the latest `sessions` and `workspaces` (one
+  entry per Playdown window), and again whenever they change.
+- **Terminals.** `output` and `scrollback` of a session arrive only after
+  `{"op":"attach","id"}` on this connection, so attach again after
+  reconnecting. `{"op":"rename","id","name"}` names a tab; like typing, it is
+  refused for a device that may look only.
+- **Files and meters.** `{"op":"rpc","rid","cmd","args"}` runs one of
+  Playdown's commands for a device (the list is in the bridge protocol, under
+  "Commands for a device"). The answer is
+  `{"ev":"rpc_result","rid","ok":true,"result"}` or
+  `{"ev":"rpc_result","rid","ok":false,"error"}`, and it comes to this
+  connection only, as do the `fs_change` lines of a folder it watches with
+  `fs_watch`. A request can be 16 MiB at most. The companion sets which
+  device asks and whether it may write; `cid` and `ro` in a request are
+  overwritten. Errors to expect: `this device is view-only`,
+  `outside the folders open in Playdown` (a look-only device, see the
+  security model), `not available remotely` (not on the list),
+  `Playdown is not running`.
 
 ## How it works
 

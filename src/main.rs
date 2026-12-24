@@ -254,7 +254,7 @@ async fn main() {
     // a full page of output that looks like a successful start.
     let listener = web::bind(port).await;
 
-    let hub = bridge::start(socket_path.clone());
+    let hub = bridge::start(socket_path.clone(), view_only);
 
     if let Some(token) = tg_token.filter(|t| !t.is_empty()) {
         telegram::start(
