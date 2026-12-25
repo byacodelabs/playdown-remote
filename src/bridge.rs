@@ -39,6 +39,11 @@ pub struct Hub {
     /// The app connections that may ask Playdown for something (`rpc`), by
     /// the id we gave each: where its answers go.
     pub(crate) askers: Mutex<HashMap<u64, mpsc::Sender<String>>>,
+    /// Terminal id → the connections (any kind: page, link, app) showing it.
+    /// Playdown covers a terminal a device sized ("in use on another
+    /// device"); it is told `detach` (S-C8) when the last connection here
+    /// that shows the terminal lets go of it, as BRIDGE_PROTOCOL.md asks.
+    pub(crate) viewing: Mutex<HashMap<String, HashSet<u64>>>,
 }
 
 /// One app connection that may ask Playdown for something. Held for as long
@@ -76,6 +81,38 @@ fn for_one_device(line: &str) -> Option<Option<u64>> {
         rest[..end].parse::<u64>().ok()
     });
     Some(first.or_else(|| serde_json::from_str::<serde_json::Value>(line).ok()?["cid"].as_u64()))
+}
+
+/// Playdown's greeting on a new bridge connection (`{"ev":"hello","app":
+/// "playdown","version",..}`). It is for the companion, not the apps: passed
+/// on, an app took it for the companion's own `hello` and lost `proto`,
+/// `home`, `playdown` and the companion version every time Playdown started
+/// again while it was connected. Same escape argument as [`for_one_device`].
+fn is_playdown_greeting(line: &str) -> bool {
+    line.contains("\"ev\":\"hello\"")
+}
+
+/// Whether Playdown's greeting lists `detach` in its `caps` (S-D8). An older
+/// Playdown lists nothing and answers `detach` with `{"ev":"error","msg":
+/// "unknown op"}`, which would go to every app: so it is never sent one.
+fn greeting_has_detach(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v["caps"].as_array().map(|caps| caps.iter().any(|c| c == "detach")))
+        .unwrap_or(false)
+}
+
+/// The line that tells Playdown a device let go of terminal `id`.
+pub(crate) fn detach_line(id: &str) -> String {
+    serde_json::json!({ "op": "detach", "id": id }).to_string()
+}
+
+/// Is this line, on its way to Playdown, a `detach`? Only the companion
+/// makes those ([`detach_line`]); an app's own `detach` is never passed on
+/// as it came. Parsed only when the word is there at all.
+fn is_detach(line: &str) -> bool {
+    line.contains("\"detach\"")
+        && serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["op"] == "detach")
 }
 
 /// What the phones want from Playdown's chat-UI sessions. This is the state,
@@ -133,11 +170,59 @@ impl Hub {
         (Asker { hub: self.clone(), cid }, rx)
     }
 
+    /// The bridge to Playdown came up or went down. Apps are told
+    /// (`{"ev":"playdown","up"}`), and on the way down the lists of the last
+    /// connection are dropped: they describe a Playdown that is gone, and a
+    /// newcomer must not be shown them as if they were live.
+    ///
+    /// Done under the `connected` lock, as `subscribe` is: a connection either
+    /// reads the old state and then gets this line, or reads the new one.
+    pub(crate) fn set_up(&self, up: bool) {
+        let mut connected = self.connected.lock().unwrap();
+        if *connected == up {
+            return;
+        }
+        *connected = up;
+        if !up {
+            *self.last_sessions.lock().unwrap() = None;
+            *self.last_workspaces.lock().unwrap() = None;
+        }
+        let _ = self.events.send(format!("{{\"ev\":\"playdown\",\"up\":{up}}}"));
+    }
+
+    /// Whether Playdown is there now, and the lines from it from this moment
+    /// on: read together, so a change in between is never missed.
+    pub fn subscribe(&self) -> (bool, broadcast::Receiver<String>) {
+        let connected = self.connected.lock().unwrap();
+        (*connected, self.events.subscribe())
+    }
+
     /// Hand an answer to the connection that asked. Gone by now: dropped.
     fn answer(&self, cid: u64, line: String) {
         if let Some(to) = self.askers.lock().unwrap().get(&cid) {
             let _ = to.try_send(line);
         }
+    }
+
+    /// Connection `conn` shows terminal `id` now (`attach`).
+    pub fn term_shown(&self, conn: u64, id: &str) {
+        self.viewing.lock().unwrap().entry(id.to_string()).or_default().insert(conn);
+    }
+
+    /// Connection `conn` no longer shows terminal `id` (it said `detach`,
+    /// opened too many, or left). When nobody here shows it any more,
+    /// Playdown is told, so the cover over it goes if a device of ours sized
+    /// it (S-C8). While another device still shows it, the cover stays: it
+    /// is still in use on another device.
+    pub fn term_left(&self, conn: u64, id: &str) {
+        let mut viewing = self.viewing.lock().unwrap();
+        let Some(conns) = viewing.get_mut(id) else { return };
+        if !conns.remove(&conn) || !conns.is_empty() {
+            return;
+        }
+        viewing.remove(id);
+        drop(viewing);
+        let _ = self.to_bridge.try_send(detach_line(id));
     }
 
     /// Tell Playdown how many devices we are serving. Called whenever a phone
@@ -264,6 +349,7 @@ pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
         ui: Mutex::new(Default::default()),
         ui_changed: Notify::new(),
         askers: Mutex::new(HashMap::new()),
+        viewing: Mutex::new(HashMap::new()),
     });
 
     let hub2 = hub.clone();
@@ -271,7 +357,7 @@ pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
         loop {
             match UnixStream::connect(&socket_path).await {
                 Ok(stream) => {
-                    *hub2.connected.lock().unwrap() = true;
+                    hub2.set_up(true);
                     eprintln!("[bridge] connected");
                     let (read_half, mut write) = stream.into_split();
                     // Introduce ourselves so Playdown's Settings can name this
@@ -292,6 +378,9 @@ pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
                     let ui = hub2.ui_sync(&mut told);
                     let _ = write.write_all(ui.as_bytes()).await;
                     let mut lines = BufReader::new(read_half).lines();
+                    // Whether this Playdown knows `detach` (its greeting says
+                    // so). Until it has greeted us, it is taken not to.
+                    let mut playdown_detaches = false;
                     loop {
                         tokio::select! {
                             line = lines.next_line() => {
@@ -307,6 +396,11 @@ pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
                                                 "[bridge] disconnected by Playdown - exiting"
                                             );
                                             std::process::exit(0);
+                                        }
+                                        // Playdown saying hello to us: not for the apps.
+                                        if is_playdown_greeting(&line) {
+                                            playdown_detaches = greeting_has_detach(&line);
+                                            continue;
                                         }
                                         // An answer to one app: for it alone.
                                         if let Some(whose) = for_one_device(&line) {
@@ -328,6 +422,11 @@ pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
                             }
                             out = to_rx.recv() => {
                                 let Some(msg) = out else { return };
+                                // An older Playdown would answer it with an
+                                // error for every app: it has no cover to lift.
+                                if !playdown_detaches && is_detach(&msg) {
+                                    continue;
+                                }
                                 if write.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
                                     break;
                                 }
@@ -340,7 +439,7 @@ pub fn start(socket_path: String, view_only: bool) -> Arc<Hub> {
                             }
                         }
                     }
-                    *hub2.connected.lock().unwrap() = false;
+                    hub2.set_up(false);
                     eprintln!("[bridge] disconnected — retrying");
                 }
                 Err(_) => { /* Playdown not running or bridge off */ }
@@ -367,11 +466,66 @@ mod tests {
             ui: Mutex::new(Default::default()),
             ui_changed: Notify::new(),
             askers: Mutex::new(HashMap::new()),
+            viewing: Mutex::new(HashMap::new()),
         }
     }
 
     fn lines(ops: &[(&str, &str)]) -> String {
         ops.iter().map(|(op, id)| ui_op(op, id) + "\n").collect()
+    }
+
+    #[test]
+    fn playdown_says_in_its_greeting_whether_it_knows_detach() {
+        assert!(greeting_has_detach(r#"{"ev":"hello","v":1,"app":"playdown","version":"2","caps":["detach","redraw"]}"#));
+        assert!(!greeting_has_detach(r#"{"ev":"hello","v":1,"app":"playdown","version":"1"}"#));
+        assert!(!greeting_has_detach(r#"{"ev":"hello","caps":["redraw"]}"#));
+        assert!(!greeting_has_detach(r#"{"ev":"hello","caps":"detach"}"#));
+    }
+
+    #[test]
+    fn only_a_detach_is_held_back_from_an_older_playdown() {
+        assert!(is_detach(&detach_line("t1")));
+        assert!(is_detach(r#"{"op":"detach","id":"detach"}"#));
+        assert!(!is_detach(r#"{"op":"ui_detach","id":"s1"}"#));
+        assert!(!is_detach(r#"{"op":"ui_detach","id":"detach"}"#));
+        assert!(!is_detach(r#"{"op":"input","id":"t1","data":"ZGV0YWNo"}"#));
+    }
+
+    #[test]
+    fn playdown_hears_of_a_terminal_let_go_when_nobody_here_shows_it() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let h = Hub { to_bridge: tx, ..hub() };
+        h.term_left(1, "t1"); // never shown: nothing to say
+        h.term_shown(1, "t1");
+        h.term_shown(2, "t1");
+        h.term_shown(2, "t1"); // attached again: still one
+        h.term_left(1, "t1");
+        assert!(rx.try_recv().is_err(), "another device still shows it");
+        h.term_left(3, "t1"); // a connection that never showed it
+        assert!(rx.try_recv().is_err());
+        h.term_left(2, "t1");
+        assert_eq!(rx.try_recv().unwrap(), r#"{"id":"t1","op":"detach"}"#);
+        h.term_left(2, "t1"); // once
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn apps_hear_when_playdown_comes_and_goes_and_its_lists_go_with_it() {
+        let h = hub();
+        let (up, mut rx) = h.subscribe();
+        assert!(!up);
+        h.set_up(true);
+        h.set_up(true); // no change: nothing to say
+        *h.last_sessions.lock().unwrap() = Some(r#"{"ev":"sessions","sessions":[]}"#.into());
+        *h.last_workspaces.lock().unwrap() = Some(r#"{"ev":"workspaces","workspaces":[]}"#.into());
+        let (up, mut later) = h.subscribe();
+        assert!(up);
+        h.set_up(false);
+        assert_eq!(rx.try_recv().unwrap(), r#"{"ev":"playdown","up":true}"#);
+        assert_eq!(rx.try_recv().unwrap(), r#"{"ev":"playdown","up":false}"#);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(later.try_recv().unwrap(), r#"{"ev":"playdown","up":false}"#);
+        assert!(h.last_sessions.lock().unwrap().is_none() && h.last_workspaces.lock().unwrap().is_none());
     }
 
     #[test]
@@ -386,6 +540,10 @@ mod tests {
         assert_eq!(for_one_device(r#"{"cid":"4","ev":"rpc_result","ok":true}"#), Some(None));
         // Everything else is for everyone.
         assert_eq!(for_one_device(r#"{"ev":"sessions","sessions":[]}"#), None);
+        // Playdown's greeting stays with the companion; a chat quoting one does not.
+        assert!(is_playdown_greeting(r#"{"app":"playdown","ev":"hello","v":3,"version":"1.4.0"}"#));
+        assert!(!is_playdown_greeting(r#"{"ev":"ui","id":"c1","text":"{\"ev\":\"hello\"}"}"#));
+        assert!(!is_playdown_greeting(r#"{"ev":"sessions","sessions":[]}"#));
         assert_eq!(for_one_device(r#"{"data":"aGk=","ev":"output","id":"t1"}"#), None);
         // A file that holds these very words: inside a text a quote is escaped.
         let file = serde_json::json!({ "ev": "ui", "id": "c1", "text": r#"{"cid":4,"ev":"rpc_result"}"# }).to_string();

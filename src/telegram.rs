@@ -507,6 +507,7 @@ mod tests {
             ui: Default::default(),
             ui_changed: Default::default(),
             askers: Default::default(),
+            viewing: Default::default(),
         });
         let mut parser = vt100::Parser::new(VT_ROWS, VT_COLS, 0);
         parser.process(screen_bytes);

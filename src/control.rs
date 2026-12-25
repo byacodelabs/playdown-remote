@@ -100,6 +100,16 @@ fn percent(text: &str) -> String {
     out
 }
 
+/// `host:port` of an HTTPS address as `https::State::Ready` has it
+/// ("https://mac.tail1234.ts.net/" is "mac.tail1234.ts.net:443").
+fn https_host(url: &str) -> Option<String> {
+    let host = url.strip_prefix("https://")?.trim_end_matches('/');
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    Some(if host.contains(':') { host.to_string() } else { format!("{host}:443") })
+}
+
 /// What an app needs to find this computer and ask to be let in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Invite {
@@ -291,6 +301,30 @@ impl Control {
         match &*self.https.lock().unwrap() {
             https::State::Ready { url } => Some(url.clone()),
             _ => None,
+        }
+    }
+
+    /// Where a paired app finds this computer right now, as
+    /// `[{"addr","kind"}]`: the addresses of the pairing link (`ip:port`,
+    /// kind `tailscale` or `lan`, Tailscale first), then the HTTPS address
+    /// while it is up (`host:port`, kind `https`: reached with `https://` and
+    /// `wss://`). Six at most. An app keeps these over the ones it was paired
+    /// with, which go stale when the network hands out a new address.
+    pub fn reach(&self) -> Value {
+        let mut addrs: Vec<(String, &str)> = crate::app_addrs(self.port);
+        if let Some(host) = self.https_url().as_deref().and_then(https_host) {
+            if addrs.len() == 6 {
+                addrs.pop();
+            }
+            addrs.push((host, "https"));
+        }
+        addrs.into_iter().map(|(addr, kind)| json!({ "addr": addr, "kind": kind })).collect()
+    }
+
+    /// An app removed itself ("Forget" on the phone).
+    pub fn unpaired(&self, device: &DeviceInfo) {
+        if self.devices.unpair(&device.id).is_some() && !self.json {
+            self.say(&format!("  {} forgot this computer and was removed.", device.name));
         }
     }
 
@@ -861,6 +895,48 @@ mod tests {
 
     fn ready() -> https::State {
         https::State::Ready { url: "https://mac.tail1234.ts.net/".into() }
+    }
+
+    #[test]
+    fn the_https_address_is_given_to_an_app_as_host_and_port() {
+        assert_eq!(https_host("https://mac.tail1234.ts.net/").as_deref(), Some("mac.tail1234.ts.net:443"));
+        assert_eq!(https_host("https://mac.tail1234.ts.net:8443/").as_deref(), Some("mac.tail1234.ts.net:8443"));
+        assert_eq!(https_host("https://mac.tail1234.ts.net").as_deref(), Some("mac.tail1234.ts.net:443"));
+        for not_one in ["http://mac.tail1234.ts.net/", "https://", "https:///", "https://a/b", ""] {
+            assert_eq!(https_host(not_one), None, "{not_one}");
+        }
+    }
+
+    #[test]
+    fn an_app_is_told_every_address_and_the_https_one_while_it_is_up() {
+        let (with, dir) = control(ready());
+        let addrs = with.reach();
+        let list = addrs.as_array().unwrap();
+        assert!(list.len() <= 6);
+        assert_eq!(list.last().unwrap(), &json!({ "addr": "mac.tail1234.ts.net:443", "kind": "https" }));
+        // The others are the ones of the pairing link, in its order.
+        let invite: Vec<Value> = with.invite().addrs.iter().map(|(a, k)| json!({ "addr": a, "kind": k })).collect();
+        assert_eq!(list[..list.len() - 1], invite[..list.len() - 1]);
+        let _ = std::fs::remove_dir_all(dir);
+        let (without, dir) = control(https::State::Off);
+        assert!(without.reach().as_array().unwrap().iter().all(|a| a["kind"] != "https"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_app_that_forgets_itself_leaves_the_list() {
+        let (ctl, dir) = control(ready());
+        let (device, token) = ctl.admit("Pixel 8", "Android 14", Access::View).unwrap();
+        let mut removals = ctl.devices.removals();
+        ctl.unpaired(&device);
+        assert_eq!(removals.try_recv().ok(), Some(device.id.clone()));
+        assert!(ctl.devices.snapshot().is_empty());
+        assert_eq!(ctl.devices.verify(&token), None);
+        assert_eq!(ctl.devices.standing(&device.id), devices::Standing::Unpaired);
+        // Again: nothing more happens.
+        ctl.unpaired(&device);
+        assert!(removals.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ USAGE: playdown-remote [OPTIONS]
   --https                 Also answer on https://<machine>.<tailnet>.ts.net (Tailscale Serve)
   --https-off             Remove that HTTPS address from Tailscale, then exit
   --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)
+  --name <TEXT>           The name apps list this computer under (default: the host name)
 ```
 
 ## HTTPS address through Tailscale (optional)
@@ -124,7 +125,8 @@ companion or Playdown restarts. There are two kinds:
 
 `devices` lists what is paired and `revoke <number>` removes one: it is cut off
 at once and its pairing is void. On the phone, **Forget** under the session
-list does the same for that browser. Up to 12 devices can be paired, and one
+list does the same for that browser, and the app's **Forget** for that app
+(see "For apps"). Up to 12 devices can be paired, and one
 that has not come back for 400 days is forgotten.
 
 Each device is let in to do everything or to look only. Playdown sets that
@@ -348,7 +350,7 @@ Printed on stdout:
 
 | Line | When |
 |---|---|
-| `{"event":"ready","version","port","view_only","urls","features","https"}` | Once, at start. `urls` as below, `features` is `["https","pairing","apps"]`, `https` is the `https` line without `event` |
+| `{"event":"ready","version","port","name","view_only","urls","features","https"}` | Once, at start. `name` is the name apps list this computer under (`--name`, or the host name), `urls` as below, `features` is `["https","pairing","apps"]`, `https` is the `https` line without `event` |
 | `{"event":"urls","urls":[{"url","kind","qr"}]}` | The addresses changed. `kind` is `lan` or `tailscale`, `qr` is the QR as text |
 | `{"event":"https","state"}` | The HTTPS address changed. `state` is `off`, `starting`, `ready` (with `url`) or `error` (with `error` and `hint`) |
 | `{"event":"pairing","open":true,"expires","app":{"code","link","qr","addrs":[{"addr","kind"}],"name"}}` | Pairing opened, or the HTTPS address changed while it was open. `expires` is in Unix seconds. `app` is for an app: its code, the `playdown://pair` link and that link as a QR, the addresses it may try (`kind` is `tailscale` or `lan`) and this computer's name. While the HTTPS address is up there is also `code`, `url` and `qr` for a browser; `url` carries the code |
@@ -377,14 +379,26 @@ What a native app needs to pair and to connect. The port is the companion's
 **`GET /info`** needs no key and tells nothing secret:
 
 ```json
-{ "name": "my-mac", "proto": 3, "version": "0.7.0", "pairing": true }
+{ "name": "my-mac", "proto": 6, "version": "0.7.0", "pairing": true }
 ```
 
-`pairing` is `true` while pairing is open. `proto` is the protocol number of
-the WebSocket below: 1 has terminals and Claude chats as the page uses them,
-2 adds `rpc`, `workspaces`, and terminal output only for attached sessions,
-3 adds chat sync v2 (`ui_attach` with `have`, `ui_page`, `ui_ack`; see
-"Chats" below).
+`name` is the computer's host name without its domain, or the name given with
+`--name`. `pairing` is `true` while pairing is open. `proto` is the protocol
+number of the WebSocket below: 1 has terminals and Claude chats as the page
+uses them, 2 adds `rpc`, `workspaces`, and terminal output only for attached
+sessions, 3 adds chat sync v2 (`ui_attach` with `have`, `ui_page`, `ui_ack`;
+see "Chats" below), 4 adds `addrs`, `bye` and the app's own removal
+(`/unpair`, `{"op":"unpair"}`), 5 adds `playdown` and `home` in `hello`, the
+`{"ev":"playdown","up"}` line, `rpc` `list_dir` and the view-only rule for
+`ui_history` with `cwd`, 6 adds `{"op":"detach"}` for terminals and sends a
+terminal's replay only to the connection that asked for it, all below. Every addition is optional for an
+app: an older companion lacks the field, or answers `/unpair` with 404, and the
+app goes on without it.
+
+`GET /info?dt=<token>` with a paired app's token adds where to find this
+computer now (`addrs`, as in `hello` below). Without a token, or with one that
+is not a paired app's, the answer is the one above: the Tailscale address is
+shown only to those let in.
 
 **`POST /pair`** asks to be let in. The body is JSON of at most 4096 bytes:
 
@@ -399,7 +413,7 @@ seconds on one connection, and close that connection to stop asking.
 
 | Status | Body | Meaning |
 |---|---|---|
-| 200 | `{"token","access","deviceId","computerName"}` | Let in. Keep `token`: it is shown once. `access` is `full` or `view` |
+| 200 | `{"token","access","deviceId","computerName","addrs"}` | Let in. Keep `token`: it is shown once. `access` is `full` or `view`. `addrs` (proto 4) as in `hello` below |
 | 400 | `{"error":"bad_request"}` | The body is not as above |
 | 403 | `{"error":"invalid_or_expired"}` | Wrong code, or pairing is not open |
 | 403 | `{"error":"declined"}` | The person said no |
@@ -429,6 +443,47 @@ carries `proto`, `version` and `view_only` for this device. When what the
 device may do is changed on the computer, its connection is closed: connect
 again and read `hello`.
 
+From proto 4 on:
+
+- **Where to find this computer.** `hello` (and the answer to `/pair`, and
+  `/info?dt=`) carries `addrs`, the addresses this computer answers on now,
+  in the order to try them (six at most):
+
+  ```json
+  { "ev": "hello", "tailscale": "100.88.14.7", "version": "0.7.0", "proto": 4, "view_only": false, "device": "Pixel 8",
+    "addrs": [ { "addr": "100.88.14.7:7423", "kind": "tailscale" },
+               { "addr": "192.168.1.20:7423", "kind": "lan" },
+               { "addr": "my-mac.tail1234.ts.net:443", "kind": "https" } ] }
+  ```
+
+  `kind` `tailscale` and `lan` are plain `http://` and `ws://` (as in the
+  QR); `https` is the HTTPS address (only while it is up, see
+  "HTTPS address through Tailscale"), reached with `https://` and `wss://`.
+  Keep these over the ones the app was paired with: a network can hand out a
+  new address, and Tailscale may come up after pairing.
+- **Why the connection closes.** Right before the companion closes a paired
+  device's connection it says why:
+
+  | Frame | Meaning |
+  |---|---|
+  | `{"ev":"bye","why":"revoked"}` | Removed on the computer. The token is of no use: pair again, do not retry |
+  | `{"ev":"bye","why":"access","access":"view"}` | What the device may do changed (`view` or `full`). Connect again: the new `hello` says `view_only` |
+  | `{"ev":"bye","why":"unpaired"}` | The device removed itself (below), here or on another of its connections |
+
+  Ignore a `why` you do not know. A connection can still close without a
+  `bye` (a network that drops, a companion that stops): `/auth?dt=` tells
+  "removed" from "unreachable" as before.
+- **Forget this computer.** An app removes itself from the computer's list,
+  which frees its place and makes its token useless:
+  `POST /unpair` with the body `{"dt":"<token>"}` (or `POST /unpair?dt=<token>`),
+  on any address, no cookie and no origin needed. 204: removed. 401
+  `{"error":"not_paired"}`: the token is not (or no longer) paired, which is
+  done too. 400 `{"error":"bad_request"}`: no token. On an open connection
+  `{"op":"unpair"}` does the same: answered `{"ev":"bye","why":"unpaired"}`,
+  then closed. A device that may look only may do both. On a companion older
+  than proto 4 (`/unpair` answers 404, the op is ignored), forget the computer
+  on the phone only.
+
 - **Stay heard.** Send something at least every 15 seconds:
   `{"op":"ping"}` is answered with `{"ev":"pong"}`, and a WebSocket ping
   frame counts too. A connection that sent nothing for 45 seconds is closed.
@@ -437,7 +492,7 @@ again and read `hello`.
   entry per Playdown window), and again whenever they change.
 - **Terminals.** `output` and `scrollback` of a session arrive only after
   `{"op":"attach","id"}` on this connection, so attach again after
-  reconnecting. `{"op":"rename","id","name"}` names a tab; like typing, it is
+  reconnecting (proto 6: `detach` and one replay per attach, below). `{"op":"rename","id","name"}` names a tab; like typing, it is
   refused for a device that may look only.
 - **Files and meters.** `{"op":"rpc","rid","cmd","args"}` runs one of
   Playdown's commands for a device (the list is in the bridge protocol, under
@@ -451,6 +506,14 @@ again and read `hello`.
   `outside the folders open in Playdown` (a look-only device, see the
   security model), `not available remotely` (not on the list),
   `Playdown is not running`.
+  Passed on as reads (a device that may look only may ask): `git_status`
+  `{"root"}` (git marks and branch of a folder), `stat` `{"path"}` (size,
+  time and kind of a file before opening it), `limits` (the agents' 5-hour
+  and weekly limits), besides `list_dir`, `fs_watch` and `fs_unwatch`. Passed
+  on as a write: `agent_login` `{"provider"}` (a terminal on the computer
+  runs the agent's login). Their answers are Playdown's; an older Playdown
+  answers `not available remotely: <cmd>`, and an older companion
+  `not available remotely`, so an app falls back on either text.
 - **Chats** (chat sync v2, proto 3). The chat ops of the bridge protocol
   pass through, with these additions; the companion stores nothing:
   - `{"op":"ui_attach","id","v":2,"have":[[ix,h],…]}` goes to Playdown as
@@ -482,6 +545,76 @@ again and read `hello`.
   - The `ui_page` and `ui_ack` events go to every connection, as `ui`
     events do: keep the ones for the chat you show (`id`), and ignore events
     you do not know. Older apps and the page do.
+
+From proto 5 on:
+
+- **Is Playdown there?** `hello` carries `playdown` (`true` while Playdown
+  runs with its bridge on) and `home` (the home folder of the person on the
+  computer, without a trailing `/`; `null` when the companion cannot tell):
+
+  ```json
+  { "ev": "hello", "proto": 5, "view_only": false, "device": "Pixel 8", "addrs": [ … ],
+    "playdown": true, "home": "/Users/me" }
+  ```
+
+  When the bridge goes down or comes up, every connection gets
+  `{"ev":"playdown","up":false}` or `{"ev":"playdown","up":true}`. While it
+  is down there are no lists: show "Playdown is closed" instead of the last
+  `sessions`, which are no longer replayed to a connection that comes in
+  then. After `up:true` the new `sessions` and `workspaces` follow. Without
+  `playdown` in `hello` (proto 4 and older), there is no such signal: the
+  last lists stay as they were.
+- **A folder browser.** `rpc` `list_dir` `{"path"}` (an absolute path)
+  answers one level of that folder, from Playdown:
+  `[{"name","path","is_dir","size","mtime","items"?}]`, folders first, `mtime`
+  in ms, `items` (folders only) the number of entries inside. A device that
+  may look only gets `outside the folders open in Playdown` for a folder
+  outside the open windows. An older Playdown answers
+  `not available remotely`: offer a typed absolute path instead.
+- **History of a folder with no window.** `ui_history` may name a folder
+  with `cwd` (Playdown's side of this is in the bridge protocol). That reaches
+  past the open windows, so for a device that may look only the companion
+  answers it at once, to that connection alone, and Playdown never sees it:
+
+  ```json
+  { "ev": "ui_history", "q": "h1", "cwd": "/Users/me/code/x", "sessions": [], "error": "this device is view-only" }
+  ```
+
+  (`q` and `ws` are the request's, when it had them.) `ui_history` with `ws`,
+  or with neither, only reads and passes for every device, as before.
+
+From proto 6 on:
+
+- **Letting go of a terminal.** `{"op":"detach","id":"t1"}` says this
+  connection no longer shows that terminal: its `output` stops coming here
+  at once (the next `attach` starts it again, with a replay). When no
+  connection to this companion shows that terminal any more, Playdown is told
+  `{"op":"detach","id":"t1"}`, so the "in use on another device" cover over it
+  in Playdown's window goes (when a device sized it) and the terminal takes
+  the window's size again. While another device still shows it, the cover
+  stays. A connection that goes away lets go of every terminal it showed in
+  the same way. No answer. A device that may look only may detach. Older
+  companions ignore the op (the output keeps coming until the connection
+  closes), so an app can send it to any companion. A Playdown that does not
+  list `detach` in its greeting (`caps`) is never sent it: it would answer
+  `unknown op` to every app.
+- **One replay per attach.** The `scrollback` Playdown answers an `attach`
+  with goes only to the connection whose `attach` asked for it, once.
+  Another device opening the same terminal no longer replays it on this one,
+  so an app can treat every `scrollback` as "reset, then write this". Live
+  `output` still goes to every connection showing that terminal.
+- **Redraw.** `attach` may carry `"redraw": true|false`; it goes to Playdown
+  as it came. A Playdown with S-D9 then has a full-screen program draw itself
+  again after the replay (by default when the terminal is on the alternate
+  screen) and marks that replay `"redraw": true`; what it draws arrives as
+  `output`. An older Playdown ignores the field.
+
+  ```json
+  → { "op": "attach", "id": "t1", "redraw": true }
+  ← { "ev": "scrollback", "id": "t1", "data": "<base64>", "redraw": true }
+  → { "op": "resize", "id": "t1", "cols": 100, "rows": 30 }
+  → { "op": "detach", "id": "t1" }
+  ```
 
 ## How it works
 

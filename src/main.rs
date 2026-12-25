@@ -33,6 +33,8 @@ fn help() -> ! {
          through Tailscale Serve (it stays set up after exit)\n  \
          --https-off             Remove that HTTPS address from Tailscale, then exit\n  \
          --devices <PATH>        Paired devices file (default: ~/.playdown/remote-devices.json)\n  \
+         --name <TEXT>           The name apps list this computer under (default: the\n                          \
+         host name without its domain)\n  \
          --json                  Print a machine-readable ready line (for supervisors),\n                          \
          then one whenever the addresses, the HTTPS address, pairing\n                          \
          or the paired devices change; commands are read from stdin\n  \
@@ -74,9 +76,27 @@ pub(crate) fn app_addrs(port: u16) -> Vec<(String, &'static str)> {
     addrs
 }
 
-/// This computer's name, as an app lists it: the host name without its
-/// domain ("zicos-mac" for "zicos-mac.local").
+/// The name given with `--name`, kept as `computer_name` gives it out.
+static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// This computer's name, as an app lists it: the one given with `--name`, or
+/// else the host name without its domain ("zicos-mac" for "zicos-mac.local").
 pub(crate) fn computer_name() -> String {
+    if let Some(name) = NAME.get() {
+        return name.clone();
+    }
+    host_name()
+}
+
+/// What `--name` gives: cleaned as a device name is (one line, 40 characters
+/// at most). `None` for a name with nothing left once cleaned: the host name
+/// is used then.
+fn given_name(raw: &str) -> Option<String> {
+    let plain: String = raw.chars().filter(|c| !c.is_control()).collect();
+    (!plain.trim().is_empty()).then(|| devices::clean_name(raw))
+}
+
+fn host_name() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is ours and its length is passed along; the name is
     // cut off (and may then lack its final zero) when it does not fit.
@@ -182,6 +202,11 @@ async fn main() {
             "--https" => https_on = true,
             "--https-off" => https_off = true,
             "--devices" => devices_path = args.next(),
+            "--name" => {
+                if let Some(name) = args.next().as_deref().and_then(given_name) {
+                    let _ = NAME.set(name);
+                }
+            }
             "--parent-pid" => parent_pid = args.next().and_then(|v| v.parse().ok()),
             "--telegram" => tg_token = args.next(),
             "--telegram-chat" => tg_chat = args.next(),
@@ -287,6 +312,8 @@ async fn main() {
             "event": "ready",
             "version": env!("CARGO_PKG_VERSION"),
             "port": port,
+            // The name apps list this computer under (`--name`, or the host name).
+            "name": computer_name(),
             "view_only": view_only,
             "urls": urls_json(&urls),
             // What this version can do, so a supervisor knows what to offer.
@@ -348,4 +375,20 @@ async fn main() {
     }
 
     web::serve(listener, token, hub, view_only, ctl).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_given_name_is_cleaned_and_an_empty_one_is_no_name() {
+        assert_eq!(given_name("Office Mac").as_deref(), Some("Office Mac"));
+        assert_eq!(given_name("  Studio\n").as_deref(), Some("Studio"));
+        assert_eq!(given_name(&"x".repeat(60)).map(|n| n.chars().count()), Some(40));
+        assert_eq!(given_name("Device").as_deref(), Some("Device"));
+        for nothing in ["", "   ", "\n\t"] {
+            assert_eq!(given_name(nothing), None, "{nothing:?}");
+        }
+    }
 }

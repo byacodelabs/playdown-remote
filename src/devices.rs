@@ -136,6 +136,17 @@ impl DeviceInfo {
     }
 }
 
+/// Where a device stands (`Devices::standing`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Standing {
+    /// Still paired, and allowed this much.
+    Paired(Access),
+    /// Removed on the computer (or from the file by another companion).
+    Removed,
+    /// It removed itself.
+    Unpaired,
+}
+
 /// The list is full: one has to be removed first.
 #[derive(Debug, PartialEq)]
 pub struct Full;
@@ -153,6 +164,9 @@ struct Inner {
     /// Removed in this run. They stay out until a restart, whatever the file
     /// says: a removal that could not be saved has to hold all the same.
     revoked: HashSet<String>,
+    /// Of those, the ones that removed themselves (an app's "Forget"), so
+    /// their other connections are told why they close.
+    unpaired: HashSet<String>,
     /// The file that is there now is not ours to read: a later version wrote
     /// it, or it is damaged. It appeared while we run, so something else is
     /// using it, and it is never written over.
@@ -347,6 +361,7 @@ impl Devices {
                 saved_seen,
                 stamp: stamp_of(&path),
                 revoked: HashSet::new(),
+                unpaired: HashSet::new(),
                 foreign: false,
                 unsaved: None,
                 retry_at: 0,
@@ -553,16 +568,41 @@ impl Devices {
 
     /// Remove a device: its cookie or token stops working and its connections close.
     pub fn revoke(&self, id: &str) -> Option<DeviceInfo> {
+        self.remove(id, false)
+    }
+
+    /// The device removes itself (an app's "Forget"). The same as `revoke`,
+    /// but its connections are told it was its own doing.
+    pub fn unpair(&self, id: &str) -> Option<DeviceInfo> {
+        self.remove(id, true)
+    }
+
+    fn remove(&self, id: &str, by_itself: bool) -> Option<DeviceInfo> {
         let mut inner = self.inner.lock().unwrap();
         self.refresh(&mut inner);
         let at = inner.list.iter().position(|d| d.id == id)?;
         let info = Self::info(&inner, &inner.list[at]);
         inner.list.remove(at);
         inner.revoked.insert(id.to_string());
+        if by_itself {
+            inner.unpaired.insert(id.to_string());
+        }
         self.save(&mut inner);
         let _ = self.removed.send(id.to_string());
         self.changed.notify_one();
         Some(info)
+    }
+
+    /// Where a device stands now, for a connection of it that is closed:
+    /// why it closes is said to the app first (`bye`).
+    pub fn standing(&self, id: &str) -> Standing {
+        let mut inner = self.inner.lock().unwrap();
+        self.refresh(&mut inner);
+        match inner.list.iter().find(|d| d.id == id) {
+            Some(device) => Standing::Paired(device.access),
+            None if inner.unpaired.contains(id) => Standing::Unpaired,
+            None => Standing::Removed,
+        }
     }
 
     /// Every device, oldest first.
@@ -711,6 +751,27 @@ mod tests {
         assert_eq!(devices.verify(&format!("{id}{secret}")), None); // no dot
         assert_eq!(devices.verify(&format!("{id}.")), None);
         assert_eq!(devices.verify(""), None);
+    }
+
+    #[test]
+    fn where_a_device_stands_says_why_its_connections_close() {
+        let file = TempFile::new();
+        let devices = Devices::load(file.0.clone());
+        let (kept, _) = devices.add_app("Pixel 8", "Android 14", Access::Full).unwrap();
+        let (removed, _) = devices.add_app("iPad", "iPadOS 18", Access::Full).unwrap();
+        let (left, _) = devices.add_app("Tab S9", "Android 15", Access::Full).unwrap();
+        assert_eq!(devices.standing(&kept.id), Standing::Paired(Access::Full));
+        devices.set_access(&kept.id, Access::View);
+        assert_eq!(devices.standing(&kept.id), Standing::Paired(Access::View));
+        devices.revoke(&removed.id);
+        assert_eq!(devices.standing(&removed.id), Standing::Removed);
+        assert_eq!(devices.unpair(&left.id).map(|d| d.id), Some(left.id.clone()));
+        assert_eq!(devices.standing(&left.id), Standing::Unpaired);
+        assert_eq!(devices.unpair(&left.id), None);
+        assert_eq!(devices.standing("0000000000000000"), Standing::Removed);
+        // Both left the file.
+        let reread = Devices::load(file.0.clone());
+        assert_eq!(reread.snapshot().iter().map(|d| d.id.clone()).collect::<Vec<_>>(), [kept.id]);
     }
 
     #[test]
