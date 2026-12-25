@@ -9,12 +9,14 @@
 use crate::bridge::Hub;
 use crate::control::{Asked, Control, Decision, Paired};
 use crate::devices::{Access, DeviceInfo, Kind, Standing};
+use crate::tunnel;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::Router;
 use serde_json::json;
 use std::collections::HashMap;
@@ -63,7 +65,9 @@ const COOKIE: &str = "__Host-playdown_device";
 ///    `scrollback` goes only to the connection whose `attach` asked for it,
 ///    not to every connection showing that terminal. `attach` may carry
 ///    `redraw` (bool), passed on to Playdown.
-pub const PROTO: u32 = 6;
+/// 7: also `GET /tunnel`: a connection made from this computer, for the
+///    app's browser (see `tunnel.rs`).
+pub const PROTO: u32 = 7;
 
 /// The `rpc` commands an app may send, by what they do. Playdown holds the
 /// same list (src-tauri/src/rpc.rs) and checks again: this one stops a
@@ -206,6 +210,8 @@ struct AppState {
     token: Arc<String>,
     view_only: bool,
     ctl: Arc<Control>,
+    /// Room for connections of the app's browser (`tunnel.rs`).
+    tunnels: Arc<tokio::sync::Semaphore>,
 }
 
 /// Bind the port up front so a conflict fails fast, before any URLs print.
@@ -231,7 +237,13 @@ pub async fn serve(
     view_only: bool,
     ctl: Arc<Control>,
 ) {
-    let state = AppState { hub, token: Arc::new(token), view_only, ctl };
+    let state = AppState {
+        hub,
+        token: Arc::new(token),
+        view_only,
+        ctl,
+        tunnels: Arc::new(tokio::sync::Semaphore::new(tunnel::MOST)),
+    };
     let app = Router::new()
         .route("/", get(page))
         .route("/assets/xterm.js", get(|| async { js(XTERM_JS) }))
@@ -255,8 +267,15 @@ pub async fn serve(
         // For an app, not for the page: these answer on every address.
         .route("/info", get(info))
         .route("/pair", post(app_pair).layer(DefaultBodyLimit::max(4096)))
+        .route("/tunnel", get(tunnel_upgrade))
         .route("/unpair", post(app_unpair).layer(DefaultBodyLimit::max(4096)))
         .with_state(state);
+
+    // A page is many small messages (a TLS handshake alone is several round
+    // trips): do not hold them back to fill a packet.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
 
     // With the address of whoever connected: the cookie of a paired device is
     // taken from this computer's own HTTPS proxy only.
@@ -638,6 +657,34 @@ async fn ws_upgrade(
         }
     }
     (StatusCode::UNAUTHORIZED, "bad token").into_response()
+}
+
+/// A connection of the app's browser, made from this computer (`tunnel.rs`).
+/// The status says how it went: 101 connected, 401 not paired, 403 this device
+/// may look only, 400 no `host:port`, 404 no such name, 502 refused, 504 no
+/// answer, 503 too many open.
+async fn tunnel_upgrade(ws: WebSocketUpgrade, Query(q): Query<HashMap<String, String>>, State(st): State<AppState>) -> Response {
+    // Listening starts before the check, so a removal in between is not missed.
+    let removals = st.ctl.devices.removals();
+    let Some(device) = q.get("dt").and_then(|dt| app_of(&st, dt)) else {
+        return (StatusCode::UNAUTHORIZED, "not paired").into_response();
+    };
+    if looks_only(&st, Some(&device)) {
+        return (StatusCode::FORBIDDEN, "this device is view-only").into_response();
+    }
+    let Some((host, port)) = q.get("to").and_then(|to| tunnel::target(to)) else {
+        return (StatusCode::BAD_REQUEST, "bad address").into_response();
+    };
+    let Ok(room) = st.tunnels.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many connections").into_response();
+    };
+    match tunnel::connect(&host, port, q.contains_key("plain")).await {
+        Ok(site) => ws.on_upgrade(move |socket| async move {
+            let _room = room;
+            tunnel::relay(socket, site, device.id, removals).await;
+        }),
+        Err(status) => (status, "could not connect").into_response(),
+    }
 }
 
 async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via: &'static str) {
@@ -2668,5 +2715,140 @@ mod tests {
             assert!(open.get("addrs").is_none(), "{path}: {open}");
             assert_eq!(open.as_object().unwrap().len(), 4);
         }
+    }
+
+    /// One binary frame as a client sends it (see `say`).
+    async fn put(stream: &mut tokio::net::TcpStream, bytes: &[u8]) {
+        assert!(bytes.len() < 126);
+        let mut frame = vec![0x82, 0x80 | bytes.len() as u8, 0, 0, 0, 0];
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    /// The bytes of the binary frames up to the close frame.
+    async fn until_closed(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        loop {
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).await.unwrap();
+            let len = match head[1] & 0x7f {
+                126 => stream.read_u16().await.unwrap() as usize,
+                127 => stream.read_u64().await.unwrap() as usize,
+                n => n as usize,
+            };
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.unwrap();
+            match head[0] & 0x0f {
+                2 => got.extend(body),
+                8 => return got,
+                op => panic!("unexpected frame {op}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_reaches_a_server_through_this_computer() {
+        let s = server().await;
+        let token = s.app(Access::Full).await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = site.local_addr().unwrap().port();
+        // Larger than any buffer on the way, and closed right after.
+        let page: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = page.clone();
+        tokio::spawn(async move {
+            let (mut c, _) = site.accept().await.unwrap();
+            let mut ask = [0u8; 5];
+            c.read_exact(&mut ask).await.unwrap();
+            assert_eq!(&ask, b"hello");
+            c.write_all(&sent).await.unwrap();
+        });
+        let (status, mut socket) = s.ws(&format!("/tunnel?dt={token}&to=localhost%3A{port}"), &[]).await;
+        assert_eq!(status, 101);
+        put(&mut socket, b"hel").await;
+        put(&mut socket, b"lo").await;
+        assert!(until_closed(&mut socket).await == page);
+    }
+
+    #[tokio::test]
+    async fn an_http_page_goes_through_the_proxy_of_this_computer() {
+        let s = server().await;
+        let token = s.app(Access::Full).await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = crate::proxy::Server { host: "127.0.0.1".into(), port: l.local_addr().unwrap().port(), login: None };
+        crate::proxy::tests::SET.lock().unwrap().push(("by-proxy.test".into(), crate::proxy::Way::Http(server)));
+        let asked = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut all = vec![];
+            while !all.ends_with(b"body") {
+                all.push(c.read_u8().await.unwrap());
+            }
+            c.write_all(b"HTTP/1.1 200 OK\r\n\r\nok").await.unwrap();
+            String::from_utf8(all).unwrap()
+        });
+        let (status, mut socket) = s.ws(&format!("/tunnel?dt={token}&to=by-proxy.test%3A80&plain=1"), &[]).await;
+        assert_eq!(status, 101);
+        put(&mut socket, b"POST /a").await;
+        put(&mut socket, b"/b HTTP/1.1\r\nHost: by-proxy.test\r\n\r\n").await;
+        put(&mut socket, b"body").await;
+        assert_eq!(until_closed(&mut socket).await, b"HTTP/1.1 200 OK\r\n\r\nok");
+        assert_eq!(asked.await.unwrap(), "POST http://by-proxy.test/a/b HTTP/1.1\r\nHost: by-proxy.test\r\n\r\nbody");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_is_for_a_paired_app_that_may_do_everything() {
+        let s = server().await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("to=127.0.0.1%3A{}", site.local_addr().unwrap().port());
+        let looks = s.app(Access::View).await;
+        let full = s.app(Access::Full).await;
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={looks}&{to}"), &[]).await, 403);
+        assert_eq!(s.ws_status(&format!("/tunnel?dt=junk&{to}"), &[]).await, 401);
+        // Neither the link of this run nor a browser's cookie is a way in.
+        assert_eq!(s.ws_status(&format!("/tunnel?token={TOKEN}&{to}"), &[]).await, 401);
+        let cookie = s.pair("Browser").await;
+        let origin = s.origin();
+        let extra = [("X-Forwarded-Proto", "https"), ("Origin", origin.as_str()), ("Cookie", cookie.as_str())];
+        assert_eq!(s.ws_status(&format!("/tunnel?{to}"), &extra).await, 401);
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={full}"), &[]).await, 400);
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={full}&to=nope"), &[]).await, 400);
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={full}&to=no-such-name.invalid%3A80"), &[]).await, 404);
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={full}&{to}"), &[]).await, 101);
+        drop(site);
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={full}&{to}"), &[]).await, 502);
+
+        // The companion's own --view-only holds for every app.
+        let (s, _) = serve_test(true, false).await;
+        let full = s.app(Access::Full).await;
+        assert_eq!(s.ws_status(&format!("/tunnel?dt={full}&to=127.0.0.1%3A1"), &[]).await, 403);
+    }
+
+    #[tokio::test]
+    async fn an_open_tunnel_is_cut_when_the_device_may_no_longer_use_it() {
+        let s = server().await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("to=127.0.0.1%3A{}", site.local_addr().unwrap().port());
+        let (removed, limited, stays) = (s.app(Access::Full).await, s.app(Access::Full).await, s.app(Access::Full).await);
+        let mut open = Vec::new();
+        for token in [&removed, &limited, &stays] {
+            let (status, socket) = s.ws(&format!("/tunnel?dt={token}&{to}"), &[]).await;
+            assert_eq!(status, 101);
+            open.push((socket, site.accept().await.unwrap().0));
+        }
+        let id = |token: &str| token.split_once('.').unwrap().0.to_string();
+        s.ctl.devices.revoke(&id(&removed));
+        s.ctl.devices.set_access(&id(&limited), Access::View);
+        // Both ends: the phone's, and the connection to the site.
+        for (phone, site) in &mut open[..2] {
+            assert!(closes(phone).await);
+            assert!(closes(site).await);
+        }
+        put(&mut open[2].0, b"still here").await;
+        let mut got = [0u8; 10];
+        open[2].1.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"still here");
+        // The phone goes: the site's connection does too.
+        let (phone, mut site) = open.pop().unwrap();
+        drop(phone);
+        assert!(closes(&mut site).await);
     }
 }

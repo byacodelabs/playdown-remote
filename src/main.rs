@@ -12,6 +12,8 @@ mod https;
 mod pairing;
 mod redact;
 mod telegram;
+mod proxy;
+mod tunnel;
 mod web;
 
 use rand::RngCore;

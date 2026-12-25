@@ -331,6 +331,14 @@ This is pattern matching, not a guarantee:
   everything is not held to those folders: it can type in a terminal, which
   reaches every file anyway. So on Wi-Fi, where the key can be read by others
   on the network, pair an app to look only or not at all.
+- **The computer's network for an app** (`/tunnel`): an app with full access
+  can open connections from this computer, to its VPN and to `localhost` too,
+  so a site only this computer reaches opens on the phone. It gives nothing a
+  terminal does not already give. An app that may look only, a browser and the
+  link of a run cannot. HTTPS stays encrypted between the phone and the site;
+  `http://` sites are plain text on Wi-Fi like the rest, and encrypted over
+  Tailscale. Removing the device, or changing what it may do, cuts what it has
+  open.
 - **A device that went silent** is let go after 45 seconds: it no longer
   counts as connected and frees the terminal it last sized.
 - **The app's copy on the phone** holds the page and its scripts, the same for
@@ -379,7 +387,7 @@ What a native app needs to pair and to connect. The port is the companion's
 **`GET /info`** needs no key and tells nothing secret:
 
 ```json
-{ "name": "my-mac", "proto": 6, "version": "0.7.0", "pairing": true }
+{ "name": "my-mac", "proto": 7, "version": "0.7.0", "pairing": true }
 ```
 
 `name` is the computer's host name without its domain, or the name given with
@@ -615,6 +623,31 @@ From proto 6 on:
   → { "op": "resize", "id": "t1", "cols": 100, "rows": 30 }
   → { "op": "detach", "id": "t1" }
   ```
+
+From proto 7 on:
+
+- **The computer's network.** `GET /tunnel?dt=<token>&to=<host>:<port>`, a
+  WebSocket, is one TCP connection made by the computer: it looks the name up
+  and connects first, and only then accepts the WebSocket. When the computer's
+  network settings name a proxy (HTTP, SOCKS or a configuration file; on Linux
+  `https_proxy` and the like), it goes through that, as a browser there would.
+  Add `&plain=1` when the connection carries one `http://` request.
+
+  Once it is open, binary frames are the bytes, in both directions, cut
+  anywhere; text frames mean nothing. When either side closes, so does the other. An IPv6 address goes in
+  brackets (`[::1]:3000`). One WebSocket for each connection; the app puts an
+  HTTP proxy of its own in front to use it for a browser. When it cannot:
+
+  | Status | Why |
+  |---|---|
+  | 400 | `to` is not `<host>:<port>` |
+  | 401 | Not a paired app (a browser's cookie and the token of a run do not count) |
+  | 403 | The device may look only, or `--view-only` |
+  | 404 | The computer does not know that name (check `proto` first: an older companion has no `/tunnel`) |
+  | 407 | The computer's proxy wants a password, which is not supported for system settings |
+  | 502 | The other end refused, or could not be reached |
+  | 503 | 96 connections are open already |
+  | 504 | No answer in time |
 
 ## How it works
 
