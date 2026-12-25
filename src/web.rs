@@ -9,7 +9,7 @@
 use crate::bridge::Hub;
 use crate::control::{Asked, Control, Decision, Paired};
 use crate::devices::{Access, DeviceInfo, Kind, Standing};
-use crate::tunnel;
+use crate::{download, tunnel};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
@@ -67,7 +67,9 @@ const COOKIE: &str = "__Host-playdown_device";
 ///    `redraw` (bool), passed on to Playdown.
 /// 7: also `GET /tunnel`: a connection made from this computer, for the
 ///    app's browser (see `tunnel.rs`).
-pub const PROTO: u32 = 7;
+/// 8: also `GET /file`: a file of this computer as it is, any size, for an
+///    app to keep (see `download.rs`).
+pub const PROTO: u32 = 8;
 
 /// The `rpc` commands an app may send, by what they do. Playdown holds the
 /// same list (src-tauri/src/rpc.rs) and checks again: this one stops a
@@ -212,6 +214,8 @@ struct AppState {
     ctl: Arc<Control>,
     /// Room for connections of the app's browser (`tunnel.rs`).
     tunnels: Arc<tokio::sync::Semaphore>,
+    /// Room for files on their way to an app (`download.rs`).
+    downloads: Arc<tokio::sync::Semaphore>,
 }
 
 /// Bind the port up front so a conflict fails fast, before any URLs print.
@@ -243,6 +247,7 @@ pub async fn serve(
         view_only,
         ctl,
         tunnels: Arc::new(tokio::sync::Semaphore::new(tunnel::MOST)),
+        downloads: Arc::new(tokio::sync::Semaphore::new(download::MOST)),
     };
     let app = Router::new()
         .route("/", get(page))
@@ -268,6 +273,7 @@ pub async fn serve(
         .route("/info", get(info))
         .route("/pair", post(app_pair).layer(DefaultBodyLimit::max(4096)))
         .route("/tunnel", get(tunnel_upgrade))
+        .route("/file", get(app_file))
         .route("/unpair", post(app_unpair).layer(DefaultBodyLimit::max(4096)))
         .with_state(state);
 
@@ -657,6 +663,22 @@ async fn ws_upgrade(
         }
     }
     (StatusCode::UNAUTHORIZED, "bad token").into_response()
+}
+
+/// A file for an app to keep (`download.rs`). Its token is the only key, as
+/// with `/tunnel`; a device that may look only gets what it can read already.
+async fn app_file(Query(q): Query<HashMap<String, String>>, State(st): State<AppState>, headers: HeaderMap) -> Response {
+    // Listening starts before the check, so a removal in between is not missed.
+    let removals = st.ctl.devices.removals();
+    let Some(device) = q.get("dt").and_then(|dt| app_of(&st, dt)) else {
+        return (StatusCode::UNAUTHORIZED, "not paired").into_response();
+    };
+    let only = looks_only(&st, Some(&device)).then(|| download::open_folders(st.hub.last_workspaces.lock().unwrap().as_deref()));
+    let Ok(room) = st.downloads.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many files at once").into_response();
+    };
+    let path = q.get("path").map(String::as_str).unwrap_or_default();
+    download::send(path, only.as_deref(), &headers, room, device.id, removals).await
 }
 
 /// A connection of the app's browser, made from this computer (`tunnel.rs`).
@@ -1291,6 +1313,7 @@ mod tests {
         ctl: Arc<Control>,
         dir: std::path::PathBuf,
         http: reqwest::Client,
+        hub: Arc<Hub>,
     }
 
     impl Drop for Server {
@@ -1323,8 +1346,8 @@ mod tests {
         let socket = dir.join("b.sock");
         let bridge = playdown.then(|| tokio::net::UnixListener::bind(&socket).unwrap());
         let hub = crate::bridge::start(socket.to_string_lossy().into_owned(), view_only);
-        tokio::spawn(serve(listener, TOKEN.into(), hub, view_only, ctl.clone()));
-        (Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new() }, bridge)
+        tokio::spawn(serve(listener, TOKEN.into(), hub.clone(), view_only, ctl.clone()));
+        (Server { base: format!("http://{host}"), host, ctl, dir, http: reqwest::Client::new(), hub }, bridge)
     }
 
     /// Playdown, at the other end of the bridge socket.
@@ -2744,6 +2767,94 @@ mod tests {
                 op => panic!("unexpected frame {op}"),
             }
         }
+    }
+
+    /// `GET /file` over reqwest: status, headers, body (`Err`: broken off).
+    async fn file(s: &Server, token: &str, path: &std::path::Path, extra: &[(&str, &str)]) -> (u16, HeaderMap, Result<Bytes, ()>) {
+        let url = reqwest::Url::parse_with_params(&format!("{}/file", s.base), [("dt", token), ("path", path.to_str().unwrap())]).unwrap();
+        let mut ask = reqwest::Client::new().get(url);
+        for (k, v) in extra {
+            ask = ask.header(*k, *v);
+        }
+        let res = ask.send().await.unwrap();
+        (res.status().as_u16(), res.headers().clone(), res.bytes().await.map_err(|_| ()))
+    }
+
+    #[tokio::test]
+    async fn an_app_gets_a_file_whole_or_from_where_it_stopped() {
+        let s = server().await;
+        let token = s.app(Access::Full).await;
+        let dir = std::env::temp_dir().join(format!("playdown-remote-test-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a b+é.bin");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let (status, headers, body) = file(&s, &token, &path, &[]).await;
+        assert_eq!((status, headers["content-length"].to_str().unwrap()), (200, "3000000"));
+        assert!(body.unwrap() == data);
+        let tag = headers["etag"].to_str().unwrap().to_string();
+        let (status, headers, body) = file(&s, &token, &path, &[("Range", "bytes=2999990-"), ("If-Range", &tag)]).await;
+        assert_eq!((status, headers["content-range"].to_str().unwrap()), (206, "bytes 2999990-2999999/3000000"));
+        assert_eq!(body.unwrap(), data[2_999_990..]);
+        assert_eq!(file(&s, &token, &path, &[("Range", "bytes=3000001-")]).await.0, 416);
+        // Another version by now: from the start again.
+        std::fs::write(&path, b"new").unwrap();
+        let (status, _, body) = file(&s, &token, &path, &[("Range", "bytes=2-"), ("If-Range", &tag)]).await;
+        assert_eq!((status, body.unwrap().as_ref()), (200, &b"new"[..]));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(file(&s, &token, &path, &[]).await.2.unwrap().len(), 0);
+
+        assert_eq!(file(&s, &token, &dir, &[]).await.0, 400);
+        assert_eq!(file(&s, &token, &dir.join("none"), &[]).await.0, 404);
+        assert_eq!(file(&s, &token, std::path::Path::new("a.txt"), &[]).await.0, 400);
+        assert_eq!(file(&s, "junk", &path, &[]).await.0, 401);
+        assert_eq!(file(&s, TOKEN, &path, &[]).await.0, 401);
+        let pipe = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
+        unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) };
+        assert_eq!(file(&s, &token, &dir.join("pipe"), &[]).await.0, 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_look_only_app_gets_files_of_the_open_folders_only() {
+        let s = server().await;
+        let token = s.app(Access::View).await;
+        let dir = std::env::temp_dir().join(format!("playdown-remote-test-look-{}", std::process::id()));
+        let open = dir.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::write(open.join("a.txt"), "in").unwrap();
+        std::fs::write(dir.join("b.txt"), "out").unwrap();
+        let _ = std::os::unix::fs::symlink(dir.join("b.txt"), open.join("link"));
+        assert_eq!(file(&s, &token, &open.join("a.txt"), &[]).await.0, 403, "nothing is open yet");
+        *s.hub.last_workspaces.lock().unwrap() = Some(json!({ "ev": "workspaces", "workspaces": [{ "root": open }, { "root": "" }] }).to_string());
+        assert_eq!(file(&s, &token, &open.join("a.txt"), &[]).await.2.unwrap(), "in");
+        for outside in [dir.join("b.txt"), open.join("link"), open.join("../b.txt"), dir.join("none"), dir.join("openx")] {
+            assert_eq!(file(&s, &token, &outside, &[]).await.0, 403, "{outside:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_on_its_way_is_cut_when_the_device_goes() {
+        let s = server().await;
+        let token = s.app(Access::Full).await;
+        let path = std::env::temp_dir().join(format!("playdown-remote-test-cut-{}", std::process::id()));
+        // Sparse, and more than any buffer on the way holds.
+        std::fs::File::create(&path).unwrap().set_len(1 << 30).unwrap();
+        let url = reqwest::Url::parse_with_params(&format!("{}/file", s.base), [("dt", token.as_str()), ("path", path.to_str().unwrap())]).unwrap();
+        let mut res = reqwest::get(url).await.unwrap();
+        let mut got = res.chunk().await.unwrap().unwrap().len();
+        s.ctl.devices.revoke(token.split_once('.').unwrap().0);
+        let cut = loop {
+            match res.chunk().await {
+                Ok(Some(c)) => got += c.len(),
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
+        };
+        assert!(cut && got < 1 << 30, "{got}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

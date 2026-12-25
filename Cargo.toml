@@ -7,7 +7,7 @@ license = "MIT"
 edition = "2021"
 
 [dependencies]
-tokio = { version = "1", features = ["net", "io-util", "sync", "rt-multi-thread", "macros", "time", "process"] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "rt-multi-thread", "macros", "time", "process", "fs"] }
 axum = { version = "0.8", features = ["ws"] }
 # Reading and writing a WebSocket at the same time (tunnel.rs). Already in the
 # tree (axum uses it).

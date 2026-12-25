@@ -8,6 +8,7 @@
 mod bridge;
 mod control;
 mod devices;
+mod download;
 mod https;
 mod pairing;
 mod redact;

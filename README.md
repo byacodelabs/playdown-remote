@@ -331,6 +331,10 @@ This is pattern matching, not a guarantee:
   everything is not held to those folders: it can type in a terminal, which
   reaches every file anyway. So on Wi-Fi, where the key can be read by others
   on the network, pair an app to look only or not at all.
+- **Files to keep** (`/file`): an app can copy a file to the phone, but only
+  one it could read already. One that may look only gets files inside the
+  folders open in Playdown, by where a path really leads. Removing the device,
+  or changing what it may do, stops a file on its way.
 - **The computer's network for an app** (`/tunnel`): an app with full access
   can open connections from this computer, to its VPN and to `localhost` too,
   so a site only this computer reaches opens on the phone. It gives nothing a
@@ -387,7 +391,7 @@ What a native app needs to pair and to connect. The port is the companion's
 **`GET /info`** needs no key and tells nothing secret:
 
 ```json
-{ "name": "my-mac", "proto": 7, "version": "0.7.0", "pairing": true }
+{ "name": "my-mac", "proto": 8, "version": "0.7.0", "pairing": true }
 ```
 
 `name` is the computer's host name without its domain, or the name given with
@@ -648,6 +652,16 @@ From proto 7 on:
   | 502 | The other end refused, or could not be reached |
   | 503 | 96 connections are open already |
   | 504 | No answer in time |
+
+From proto 8 on:
+
+- **A file to keep.** `GET /file?dt=<token>&path=<full path>` answers with the
+  file as it is, any kind and any size (`Content-Length` says how much). It is
+  read from the disk by the companion, so Playdown need not be open. To go on
+  after a break send `Range: bytes=<from>-` and `If-Range: <the ETag>`: 206
+  with the rest, or 200 with the whole file when it changed since. 400 not a
+  full path, or not a file; 401 not a paired app; 403 not allowed (the text
+  says why); 404 no such file; 503 sixteen files are on their way already.
 
 ## How it works
 
