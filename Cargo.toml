@@ -9,6 +9,9 @@ edition = "2021"
 [dependencies]
 tokio = { version = "1", features = ["net", "io-util", "sync", "rt-multi-thread", "macros", "time", "process"] }
 axum = { version = "0.8", features = ["ws"] }
+# Reading and writing a WebSocket at the same time (tunnel.rs). Already in the
+# tree (axum uses it).
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 serde_json = "1"
 base64 = "0.22"
 rand = "0.8"
