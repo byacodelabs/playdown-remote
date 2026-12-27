@@ -733,8 +733,10 @@ From proto 9 on:
   "skipped": <names that are not UTF-8>}`, for an app that keeps a copy and
   gets only what changed. Size and time are the two halves of the ETag of
   `/file` (there in hex). Left out: what git ignores, `.git`, `node_modules`
-  and the other folders Playdown's file tree leaves out. 400 not a folder; 401
-  not a paired app; 403 not allowed; 404 no such folder; 413 more than 100,000
+  and the other folders Playdown's file tree leaves out. 400 not a folder,
+  or the home folder or one around it (no project, and on a Mac going through
+  it brings up the system's questions about Desktop, Documents and Downloads);
+  401 not a paired app; 403 not allowed; 404 no such folder; 413 more than 100,000
   files; 503 two lists are being made already.
 
 From proto 10 on:
@@ -780,13 +782,16 @@ From proto 11 on:
 - **Asking less often.** `{"op":"ping","every":<seconds>}` says how often the
   app asks. The connection counts as gone after three times that (45 seconds
   at least, 15 minutes at most), so an app off screen need not keep the
-  phone's radio awake.
+  phone's radio awake. The price: a phone that vanished without a goodbye
+  (no signal, battery empty) stays `online` in the list of devices, and in the
+  number of viewers, for that long. With `every` 120 that is 6 minutes.
 
 From proto 12 on:
 
 - **Off screen.** With `"quiet":true` in `ping` the connection gets a
   `sessions` list only, and at once, when a session starts to wait
-  (`blocked`), stops waiting, or finishes (`working` → `done`); a changed
+  (`blocked`), waits for another request than before (`pv.r`), stops waiting,
+  or finishes (`working` → `done`); a changed
   `workspaces` list goes just before it. The app may have missed that the
   session was at work, so a list with a finished one carries
   `"was":{"<id>":"working"}`. The other lists are held. A `ping` without

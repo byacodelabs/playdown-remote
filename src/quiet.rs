@@ -3,7 +3,8 @@
 //! Every list wakes the phone's radio, and a list comes each time any session
 //! changes. Off screen an app uses it for one thing only: alerts. So while it
 //! says it is off screen (`"quiet":true` in `ping`), a list goes out at once
-//! when a session starts to wait for an answer, stops waiting, or finishes.
+//! when a session starts to wait for an answer, waits for another one, stops
+//! waiting, or finishes.
 //! The rest is held, the newest only, and follows when the app is back.
 
 use serde_json::{json, Value};
@@ -39,6 +40,14 @@ fn is(line: &str, ev: &str) -> bool {
 fn statuses(list: &Value) -> Option<HashMap<&str, &str>> {
     let rows = list["sessions"].as_array()?;
     Some(rows.iter().filter_map(|r| Some((r["id"].as_str()?, r["status"].as_str().unwrap_or("")))).collect())
+}
+
+/// Waiting session → the request it waits for (`pv.r`; empty when not said).
+/// Of several requests the list names the first: with that one answered, the
+/// session still waits, for the next.
+fn waiting(list: &Value) -> HashMap<&str, &str> {
+    let rows = list["sessions"].as_array().into_iter().flatten();
+    rows.filter(|r| r["status"] == "blocked").filter_map(|r| Some((r["id"].as_str()?, r["pv"]["r"].as_str().unwrap_or("")))).collect()
 }
 
 impl Quiet {
@@ -105,8 +114,7 @@ impl Quiet {
         let (Some(was), Some(now)) = (statuses(&old), statuses(&new)) else {
             return Out::AsItIs;
         };
-        let waits = now.iter().any(|(id, s)| *s == "blocked" && was.get(id) != Some(&"blocked"));
-        let answered = was.iter().any(|(id, s)| *s == "blocked" && now.get(id) != Some(&"blocked"));
+        let alerts = waiting(&old) != waiting(&new);
         // The app may not have seen these at work: that list was held. "Done"
         // alone would not tell it that something finished just now.
         let finished: serde_json::Map<String, Value> = now
@@ -114,7 +122,7 @@ impl Quiet {
             .filter(|(id, s)| **s == "done" && was.get(*id) == Some(&"working"))
             .map(|(id, _)| (id.to_string(), json!("working")))
             .collect();
-        if !(asked || waits || answered || !finished.is_empty()) {
+        if !(asked || alerts || !finished.is_empty()) {
             self.held_sessions = Some(line.to_string());
             return Out::Held;
         }
@@ -188,6 +196,18 @@ mod tests {
         // A new session that waits, and one that waited and is gone.
         assert_eq!(sent(q.line(&list(&[("c", "blocked")]))).len(), 1);
         assert_eq!(sent(q.line(&list(&[]))).len(), 1);
+    }
+
+    #[test]
+    fn the_next_request_of_a_waiting_session_goes_out() {
+        let asks = |r: Value, title: &str| json!({ "ev": "sessions", "sessions": [{ "id": "a", "title": title, "status": "blocked", "pv": r }] }).to_string();
+        let mut q = off_screen(&[("a", "working")]);
+        assert_eq!(sent(q.line(&asks(json!({ "r": "p1" }), "x"))).len(), 1);
+        assert!(matches!(q.line(&asks(json!({ "r": "p1" }), "y")), Out::Held), "still the same one");
+        // The first is answered, and a second one waited behind it.
+        let next = sent(q.line(&asks(json!({ "r": "p2" }), "y")));
+        assert_eq!(next[0]["sessions"][0]["pv"]["r"], "p2");
+        assert!(matches!(q.line(&asks(json!({ "r": "p2" }), "y")), Out::Held));
     }
 
     #[test]

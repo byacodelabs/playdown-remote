@@ -101,6 +101,13 @@ impl Found {
     }
 }
 
+/// The home folder, or one around it: no project, and on a Mac a walk through
+/// it goes into Desktop, Documents and Downloads, where the system stops to ask
+/// the person at the computer. Both are real paths.
+pub fn too_wide(root: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|h| h.starts_with(root))
+}
+
 /// Whether to ask git. Without one there it is not started at all: on a Mac
 /// without the developer tools that would open a window asking to install them.
 fn in_repository(dir: &Path, top: bool) -> bool {

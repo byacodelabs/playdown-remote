@@ -795,6 +795,10 @@ async fn app_files(Query(q): Query<HashMap<String, String>>, State(st): State<Ap
     if !tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir()) {
         return (StatusCode::BAD_REQUEST, "not a folder").into_response();
     }
+    let home = home_folder().and_then(|h| std::fs::canonicalize(h).ok());
+    if listing::too_wide(&root, home.as_deref()) {
+        return (StatusCode::BAD_REQUEST, "the home folder is not a project").into_response();
+    }
     let made = tokio::task::spawn_blocking(move || {
         let _room = room;
         listing::list(&root, None)
@@ -3209,6 +3213,10 @@ mod tests {
         assert_eq!(ask(full.clone(), dir.join("b.txt")).await.0, 400);
         assert_eq!(ask(full.clone(), dir.join("none")).await.0, 404);
         assert_eq!(ask("junk".into(), dir.clone()).await.0, 401);
+        // The home folder is not walked, nor what is around it.
+        let home = std::path::PathBuf::from(home_folder().unwrap());
+        assert_eq!(ask(full.clone(), home.clone()).await.0, 400);
+        assert_eq!(ask(full.clone(), home.parent().unwrap().to_path_buf()).await.0, 400);
 
         let look = s.app(Access::View).await;
         *s.hub.last_workspaces.lock().unwrap() = Some(json!({ "ev": "workspaces", "workspaces": [{ "root": dir.join("open") }] }).to_string());

@@ -302,9 +302,12 @@ impl Shape {
             }
             let rows = t["rows"].as_array().map_or(0, Vec::len);
             let old = was.remove(ix).filter(|o| has.is_some_and(|(k, _)| k == hash_of(o)));
-            // What is on the app's screen keeps its first row.
-            let cut = match (&old, has) {
-                (Some(_), Some((_, c))) if *c < rows.max(1) => *c,
+            // What is on the app's screen keeps its first row, also when the
+            // app has a version that never came by here (a page is made at
+            // another moment than the live updates). Not in a first answer: a
+            // turn that was short then may be very long by now.
+            let cut = match has {
+                Some((_, c)) if (old.is_some() || !opening) && *c < rows.max(1) => *c,
                 _ => cut_for(t),
             };
             let whole = part(t, cut);
@@ -571,6 +574,20 @@ mod tests {
         more.push(text("!"));
         let ev = sent(s.line(&ui(&[turn(0, "c", more)], 0, 1).to_string()));
         assert_eq!(ev["turns"][0]["p"][0][0], json!(["rows", 41]));
+
+        // Opened while Claude writes: the page is of a version between two
+        // live ones. The turn stays whole all the same.
+        let mut s = opened(json!([]), 10);
+        sent(s.line(&ui(std::slice::from_ref(&big), 0, 1).to_string()));
+        s.page_asked(&json!({ "before": 1, "n": 1, "whole": true }));
+        let page = json!({ "ev": "ui_page", "id": "c", "before": 1, "from": 0, "n": 1, "turns": [turn(0, "between", rows.clone())] });
+        sent(s.line(&page.to_string()));
+        let ev = sent(s.line(&ui(std::slice::from_ref(&next), 0, 1).to_string()));
+        assert_eq!(ev["turns"][0], next, "all of it, not cut again");
+        let mut then = next["rows"].as_array().unwrap().clone();
+        then.push(text("?"));
+        let ev = sent(s.line(&ui(&[turn(0, "d", then)], 0, 1).to_string()));
+        assert_eq!(ev["turns"][0]["p"][0][0], json!(["rows", 41]), "and from then on only what changed");
 
         // One row that is too long by itself still goes.
         let one = turn(0, "z", vec![text("a"), text(&"y".repeat(CUT_OVER))]);
