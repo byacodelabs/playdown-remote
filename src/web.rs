@@ -10,7 +10,7 @@ use crate::bridge::Hub;
 use crate::control::{Asked, Control, Decision, Paired};
 use crate::devices::{Access, DeviceInfo, Kind, Standing};
 use crate::webtab::{self, WebTab};
-use crate::{download, tunnel};
+use crate::{download, listing, quiet, shape, tunnel};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
@@ -70,7 +70,16 @@ const COOKIE: &str = "__Host-playdown_device";
 ///    app's browser (see `tunnel.rs`).
 /// 8: also `GET /file`: a file of this computer as it is, any size, for an
 ///    app to keep (see `download.rs`).
-pub const PROTO: u32 = 8;
+/// 9: also `GET /files`: every file of a folder with its version, for an app
+///    that keeps a copy of a project (see `listing.rs`).
+/// 10: also `first` in `ui_attach`: the app gets a chat's newest turns first,
+///    long turns in part, and of a change only what changed; `ui_page` with
+///    `whole` brings one turn with everything (see `shape.rs`).
+/// 11: a large request may come in parts (see `parts.rs`), and `ping` with
+///    `every` says how often the app asks, so it may ask less often.
+/// 12: also `quiet` in `ping`: off screen an app gets the session lists only
+///    when one makes or ends an alert (see `quiet.rs`).
+pub const PROTO: u32 = 12;
 
 /// The `rpc` commands an app may send, by what they do. Playdown holds the
 /// same list (src-tauri/src/rpc.rs) and checks again: this one stops a
@@ -125,8 +134,18 @@ fn rpc_refusal(cmd: &str, len: usize, page: bool, view_only: bool) -> Option<&'s
 const IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
 const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn idle_expired(last_heard: std::time::Instant, now: std::time::Instant) -> bool {
-    now.saturating_duration_since(last_heard) > IDLE_LIMIT
+/// An app off screen asks less often, so the phone's radio can sleep, and
+/// says how often (`every`, seconds, proto 11): three missed again, within
+/// reason.
+const IDLE_MOST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+fn idle_limit(every: Option<u64>) -> std::time::Duration {
+    let three = std::time::Duration::from_secs(every.unwrap_or(0).saturating_mul(3));
+    three.clamp(IDLE_LIMIT, IDLE_MOST)
+}
+
+fn idle_expired(last_heard: std::time::Instant, now: std::time::Instant, limit: std::time::Duration) -> bool {
+    now.saturating_duration_since(last_heard) > limit
 }
 
 /// Terminals one connection can have open at once. Far above what a device
@@ -211,6 +230,17 @@ fn term_id(line: &str) -> Option<&str> {
     let rest = &line[at..];
     Some(&rest[..rest.find('"')?])
 }
+
+/// The chat a line shows something of: its turns, older ones, a picture, the
+/// steps of an agent. `None` for any other line. Quotes inside a JSON string
+/// are escaped, so no text of a chat or a file can look like this.
+fn chat_of(line: &str) -> Option<&str> {
+    let at = line.find("\"ev\":\"ui")? + 6;
+    let rest = &line[at..];
+    let name = &rest[..rest.find('"')?];
+    matches!(name, "ui" | "ui_page" | "ui_pic" | "ui_steps").then(|| term_id(rest)).flatten()
+}
+
 /// How long an app that asks to be let in waits for a person's answer.
 const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 /// 400 days, the longest a browser keeps a cookie. Renewed on every visit.
@@ -228,6 +258,8 @@ struct AppState {
     downloads: Arc<tokio::sync::Semaphore>,
     /// The browser on this computer that the page's Web tab shows.
     web: Arc<WebTab>,
+    /// Room for lists of a folder's files (`listing.rs`).
+    lists: Arc<tokio::sync::Semaphore>,
 }
 
 /// Bind the port up front so a conflict fails fast, before any URLs print.
@@ -262,6 +294,7 @@ pub async fn serve(
         tunnels: Arc::new(tokio::sync::Semaphore::new(tunnel::MOST)),
         downloads: Arc::new(tokio::sync::Semaphore::new(download::MOST)),
         web: Arc::new(web),
+        lists: Arc::new(tokio::sync::Semaphore::new(listing::MOST)),
     };
     let app = Router::new()
         .route("/", get(page))
@@ -289,6 +322,7 @@ pub async fn serve(
         .route("/pair", post(app_pair).layer(DefaultBodyLimit::max(4096)))
         .route("/tunnel", get(tunnel_upgrade))
         .route("/file", get(app_file))
+        .route("/files", get(app_files))
         .route("/unpair", post(app_unpair).layer(DefaultBodyLimit::max(4096)))
         .with_state(state);
 
@@ -744,6 +778,38 @@ async fn app_file(Query(q): Query<HashMap<String, String>>, State(st): State<App
     download::send(path, only.as_deref(), &headers, room, device.id, removals).await
 }
 
+/// Every file of a folder, for an app that keeps a copy (`listing.rs`). What
+/// a device may list is what it may read with `/file`.
+async fn app_files(Query(q): Query<HashMap<String, String>>, State(st): State<AppState>) -> Response {
+    let Some(device) = q.get("dt").and_then(|dt| app_of(&st, dt)) else {
+        return (StatusCode::UNAUTHORIZED, "not paired").into_response();
+    };
+    let only = looks_only(&st, Some(&device)).then(|| download::open_folders(st.hub.last_workspaces.lock().unwrap().as_deref()));
+    let Ok(room) = st.lists.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many lists at once").into_response();
+    };
+    let root = match download::allowed(q.get("root").map(String::as_str).unwrap_or_default(), only.as_deref()).await {
+        Ok(r) => r,
+        Err(no) => return no.into_response(),
+    };
+    if !tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir()) {
+        return (StatusCode::BAD_REQUEST, "not a folder").into_response();
+    }
+    let home = home_folder().and_then(|h| std::fs::canonicalize(h).ok());
+    if listing::too_wide(&root, home.as_deref()) {
+        return (StatusCode::BAD_REQUEST, "the home folder is not a project").into_response();
+    }
+    let made = tokio::task::spawn_blocking(move || {
+        let _room = room;
+        listing::list(&root, None)
+    });
+    match made.await {
+        Ok(Ok(all)) => api(StatusCode::OK, None, all),
+        Ok(Err(listing::TooMany)) => (StatusCode::PAYLOAD_TOO_LARGE, "too many files").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "could not read it").into_response(),
+    }
+}
+
 /// A connection of the app's browser, made from this computer (`tunnel.rs`).
 /// The status says how it went: 101 connected, 401 not paired, 403 this device
 /// may look only, 400 no `host:port`, 404 no such name, 502 refused, 504 no
@@ -852,10 +918,12 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
         return;
     }
 
+    let mut quiet = quiet::Quiet::default();
     // Replay the latest session list so the UI renders instantly.
     // (Clone out first — a MutexGuard held across .await makes the future !Send.)
     let snap = st.hub.last_sessions.lock().unwrap().clone();
     if let Some(snap) = snap {
+        quiet.line(&snap);
         if tx.send_text(snap).await.is_err() {
             return;
         }
@@ -864,6 +932,7 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
     // The open windows of Playdown, for an app that shows projects.
     let snap = st.hub.last_workspaces.lock().unwrap().clone();
     if let Some(snap) = snap {
+        quiet.line(&snap);
         if tx.send_text(snap).await.is_err() {
             return;
         }
@@ -885,7 +954,11 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
         }
     }
     let mut watching = UiWatch(st.hub.clone(), Default::default());
+    // Of those, the chats this app takes in parts (`shape.rs`).
+    let mut shapes: HashMap<String, shape::Shape> = HashMap::new();
 
+    let mut parts = crate::parts::Parts::default();
+    let mut limit = IDLE_LIMIT;
     let mut last_heard = std::time::Instant::now();
     let mut idle = tokio::time::interval(IDLE_CHECK);
     loop {
@@ -894,7 +967,7 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
             // the guards above, so the viewer count, the watches and the
             // device's "online" are let go now, not when the network notices.
             _ = idle.tick() => {
-                if idle_expired(last_heard, std::time::Instant::now()) { break; }
+                if idle_expired(last_heard, std::time::Instant::now(), limit) { break; }
             }
             // What Playdown answered to this device, and to no other.
             answer = answers.recv() => {
@@ -932,13 +1005,59 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                         if is_terminal_data(&line) && !terms.wants(&line) {
                             continue;
                         }
+                        // A chat goes only to the devices that have it open:
+                        // while Claude works in a long turn that is hundreds
+                        // of KB, 4 times a second.
+                        let mut line = line;
+                        if let Some(id) = chat_of(&line) {
+                            if !watching.1.contains_key(id) {
+                                continue;
+                            }
+                            if let Some(s) = shapes.get_mut(id) {
+                                match s.line(&line) {
+                                    shape::Out::Nothing => continue,
+                                    shape::Out::Send(own) => line = own,
+                                    shape::Out::Ask => {
+                                        let ask = s.ask();
+                                        st.hub.ui_reask(id, Some(ask));
+                                        continue;
+                                    }
+                                    shape::Out::AsItIs => {}
+                                }
+                            }
+                        }
+                        match quiet.line(&line) {
+                            quiet::Out::AsItIs => {}
+                            quiet::Out::Held => continue,
+                            quiet::Out::Send(lines) => {
+                                if tx.send_all(lines).await.is_err() { break; }
+                                continue;
+                            }
+                        }
                         if tx.send_text(line).await.is_err() { break; }
                     }
                     // This phone fell behind and missed some updates: the
                     // chats it watches are sent whole again.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         for id in watching.1.keys() {
+                            if let Some(s) = shapes.get_mut(id) {
+                                s.missed();
+                            }
                             st.hub.ui_reask(id, None);
+                        }
+                        // An alert may have been among them.
+                        if quiet.on() {
+                            let windows = st.hub.last_workspaces.lock().unwrap().clone();
+                            let sessions = st.hub.last_sessions.lock().unwrap().clone();
+                            let mut out = Vec::new();
+                            for line in [windows, sessions].into_iter().flatten() {
+                                match quiet.line(&line) {
+                                    quiet::Out::AsItIs => out.push(line),
+                                    quiet::Out::Held => {}
+                                    quiet::Out::Send(lines) => out.extend(lines),
+                                }
+                            }
+                            if tx.send_all(out).await.is_err() { break; }
                         }
                     }
                     Err(_) => break,
@@ -949,17 +1068,34 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                 // Anything at all says the other side is alive.
                 last_heard = std::time::Instant::now();
                 let text = match msg {
-                    Message::Text(text) => text,
+                    Message::Text(text) => text.to_string(),
                     Message::Close(_) => break,
                     // Ping and pong frames of a native client, and bytes: no request.
                     _ => continue,
                 };
-                let Ok(mut req) = serde_json::from_str::<serde_json::Value>(text.as_str()) else { continue };
+                let Ok(mut req) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let mut text = text;
+                // A piece of a large request: with the last one it is as if
+                // the whole had come at once.
+                if req["op"] == "part" {
+                    let (whole, answer) = match parts.take(&req) {
+                        crate::parts::Got::Kept(answer) => (None, answer),
+                        crate::parts::Got::Whole(whole, answer) => (Some(whole), answer),
+                    };
+                    if tx.send_text(answer.to_string()).await.is_err() { break; }
+                    let Some(whole) = whole else { continue };
+                    let Ok(all) = serde_json::from_str::<serde_json::Value>(&whole) else { continue };
+                    req = all;
+                    text = whole;
+                }
                 let op = req["op"].as_str().unwrap_or("").to_string();
                 match op.as_str() {
                     // "Still there?" The answer is also how the page and an
                     // app find out that the computer went to sleep.
                     "ping" => {
+                        limit = idle_limit(req["every"].as_u64());
+                        let held = quiet.set(req["quiet"] == true);
+                        if tx.send_all(held).await.is_err() { break; }
                         if tx.send_text(r#"{"ev":"pong"}"#.to_string()).await.is_err() { break; }
                     }
                     // One of Playdown's file or meter commands. The answer
@@ -980,6 +1116,7 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                         let _ = st.hub.to_bridge.send(req.to_string()).await;
                     }
                     "sessions" => {
+                        quiet.asked();
                         let _ = st.hub.to_bridge.send(text.to_string()).await;
                     }
                     // A paired device removes itself ("Forget"). It changes
@@ -1013,7 +1150,17 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     "ui_attach" => {
                         if let Some(id) = ui_id(&req) {
                             // A newer app says which turns it already has.
-                            let line = ui_attach_v2(&req, id, text.len());
+                            let mut line = ui_attach_v2(&req, id, text.len());
+                            match shape::first_of(&req).filter(|_| line.is_some()) {
+                                Some(first) => {
+                                    let s = shapes.entry(id.to_string()).or_insert_with(|| shape::Shape::new(id));
+                                    s.attach(&req, first);
+                                    line = Some(s.ask());
+                                }
+                                None => {
+                                    shapes.remove(id);
+                                }
+                            }
                             let plain = line.is_none();
                             match watching.1.insert(id.to_string(), plain) {
                                 None => st.hub.ui_attach(id, line),
@@ -1030,6 +1177,7 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     }
                     "ui_detach" => {
                         if let Some(id) = ui_id(&req) {
+                            shapes.remove(id);
                             if let Some(plain) = watching.1.remove(id) {
                                 st.hub.ui_detach(id, plain);
                             }
@@ -1039,6 +1187,9 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
                     // Answered with a `ui_page` event to whoever watches it.
                     "ui_page" if text.len() <= MAX_UI_SYNC => {
                         if let Some(line) = ui_page_line(&req) {
+                            if let Some(s) = ui_id(&req).and_then(|id| shapes.get_mut(id)) {
+                                s.page_asked(&req);
+                            }
                             let _ = st.hub.to_bridge.send(line).await;
                         }
                     }
@@ -1268,6 +1419,12 @@ mod futures_util_split {
         impl SinkHalf {
             pub async fn send_text(&mut self, s: String) -> Result<(), ()> {
                 self.0.send(Message::Text(s.into())).await.map_err(|_| ())
+            }
+            pub async fn send_all(&mut self, lines: Vec<String>) -> Result<(), ()> {
+                for line in lines {
+                    self.send_text(line).await?;
+                }
+                Ok(())
             }
         }
         impl StreamHalf {
@@ -2097,21 +2254,87 @@ mod tests {
         say(&mut app, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[0, "a"]] })).await;
         assert_eq!(playdown.next("ui_attach").await, json!({ "op": "ui_attach", "id": "s1" }));
 
-        // Playdown's answers go to everyone, like `ui`: each app keeps the
-        // chats it shows, and the page skips what it does not know.
+        // What a chat shows goes to the devices that have it open, and to no
+        // other; whether a message was sent goes to everyone.
         let page_ev = json!({ "ev": "ui_page", "id": "s1", "before": 10, "n": 230, "turns": [] });
         let ack = json!({ "ev": "ui_ack", "id": "s1", "cid": "m-1", "ok": false, "why": "busy" });
         playdown.say(page_ev.clone()).await;
         playdown.say(ack.clone()).await;
-        for socket in [&mut app, &mut looks, &mut page] {
+        for socket in [&mut app, &mut page] {
             assert_eq!(first_frame(socket).await, page_ev);
             assert_eq!(first_frame(socket).await, ack);
         }
+        assert_eq!(first_frame(&mut looks).await, ack, "it never opened the chat");
 
         // The page leaves: the app's own line goes as it is again.
         say(&mut page, json!({ "op": "ui_detach", "id": "s1" })).await;
         say(&mut app, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[0, "a"]] })).await;
         assert_eq!(playdown.next("ui_attach").await["have"], json!([[0, "a"]]));
+    }
+
+    #[tokio::test]
+    async fn an_app_may_take_a_chat_in_parts() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut new = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let mut old = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        say(&mut old, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[2, "c"]] })).await;
+        playdown.next("ui_attach").await;
+        // What it has is ours to compare: Playdown is asked for its window.
+        say(&mut new, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [[2, "c"]], "first": 2 })).await;
+        assert_eq!(playdown.next("ui_attach").await, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [] }));
+        let turn = |ix: u64, h: &str| json!({ "ix": ix, "h": h, "rows": [{ "t": "text", "x": h.repeat(200) }] });
+        let ui = |from: usize, turns: &[serde_json::Value]| {
+            let win: Vec<_> = turns.iter().map(|t| json!([t["ix"], t["h"]])).collect();
+            json!({ "ev": "ui", "id": "s1", "offset": 0, "from": from, "n": turns.len(), "win": win, "meta": {}, "pending": [], "turns": turns[from..] })
+        };
+        let first = ui(0, &[turn(0, "a"), turn(1, "b"), turn(2, "c")]);
+        playdown.say(first.clone()).await;
+        assert_eq!(first_frame(&mut old).await, first, "an older app: as it came");
+        let got = first_frame(&mut new).await;
+        assert_eq!((&got["win"], &got["turns"]), (&json!([[1, "b"], [2, "c"]]), &json!([turn(1, "b")])));
+        // Closed and opened by the old way: as it came, too.
+        say(&mut new, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [] })).await;
+        playdown.next("ui_attach").await;
+        playdown.say(first.clone()).await;
+        assert_eq!(first_frame(&mut new).await, first);
+    }
+
+    #[test]
+    fn a_line_says_which_chat_it_shows() {
+        for ev in ["ui", "ui_page", "ui_pic", "ui_steps"] {
+            // Every key that comes before `ev` and `id` on the wire.
+            let line = json!({ "ev": ev, "id": "c1", "before": 1, "agent": "a", "cmds": [["id", "x"]], "count": 1, "data": "AA", "from": 0, "turns": [{ "id": "t9" }] }).to_string();
+            assert_eq!(chat_of(&line), Some("c1"), "{ev}");
+        }
+        for ev in ["ui_ack", "ui_answer", "ui_history", "sessions", "output"] {
+            assert_eq!(chat_of(&json!({ "ev": ev, "id": "c1" }).to_string()), None, "{ev}");
+        }
+        let file = json!({ "ev": "rpc_result", "result": r#"{"ev":"ui","from":0,"id":"c1"}"# }).to_string();
+        assert_eq!(chat_of(&file), None);
+    }
+
+    #[tokio::test]
+    async fn a_chat_goes_only_to_the_devices_that_have_it_open() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut one = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let mut two = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        say(&mut one, json!({ "op": "ui_attach", "id": "s1", "v": 2, "have": [] })).await;
+        playdown.next("ui_attach").await;
+        say(&mut two, json!({ "op": "ui_attach", "id": "s2", "v": 2, "have": [] })).await;
+        playdown.next("ui_attach").await;
+        let ui = |id: &str, n: u64| json!({ "ev": "ui", "id": id, "from": 0, "n": n, "turns": [] });
+        playdown.say(ui("s1", 1)).await;
+        playdown.say(ui("s2", 2)).await;
+        assert_eq!(first_frame(&mut one).await, ui("s1", 1));
+        assert_eq!(first_frame(&mut two).await, ui("s2", 2));
+        // Closed: nothing more of it. (Its next frame is the other chat's.)
+        say(&mut one, json!({ "op": "ui_detach", "id": "s1" })).await;
+        playdown.next("ui_detach").await;
+        say(&mut one, json!({ "op": "ui_attach", "id": "s2", "v": 2, "have": [] })).await;
+        playdown.next("ui_attach").await;
+        playdown.say(ui("s1", 3)).await;
+        playdown.say(ui("s2", 4)).await;
+        assert_eq!(first_frame(&mut one).await, ui("s2", 4));
     }
 
     #[tokio::test]
@@ -2175,6 +2398,65 @@ mod tests {
         let (_, mut newest) = s.ws(&format!("/ws?token={TOKEN}"), &[]).await;
         assert_eq!(first_frame(&mut newest).await["playdown"], true);
         assert_eq!(first_frame(&mut newest).await, sessions, "the live list is replayed again");
+    }
+
+    #[tokio::test]
+    async fn off_screen_an_app_hears_only_what_makes_an_alert() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let list = |status: &str| json!({ "ev": "sessions", "sessions": [{ "id": "t1", "label": "zsh", "status": status, "ws": "main" }] });
+        let mut off = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let mut on = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        playdown.say(list("idle")).await;
+        assert_eq!(first_frame(&mut off).await, list("idle"));
+        assert_eq!(first_frame(&mut on).await, list("idle"));
+        say(&mut off, json!({ "op": "ping", "every": 120, "quiet": true })).await;
+        assert_eq!(first_frame(&mut off).await, json!({ "ev": "pong" }));
+
+        // Work starts: only the one on screen hears it.
+        playdown.say(list("working")).await;
+        assert_eq!(first_frame(&mut on).await, list("working"));
+        assert_eq!(frame_soon(&mut off).await, None);
+        // It asks: both hear it at once.
+        playdown.say(list("blocked")).await;
+        assert_eq!(first_frame(&mut on).await, list("blocked"));
+        assert_eq!(first_frame(&mut off).await, list("blocked"));
+        // Answered, then finished.
+        playdown.say(list("working")).await;
+        assert_eq!(first_frame(&mut off).await, list("working"));
+        playdown.say(list("done")).await;
+        let mut done = list("done");
+        done["was"] = json!({ "t1": "working" });
+        assert_eq!(first_frame(&mut off).await, done);
+        // Back on screen: first what was held.
+        playdown.say(list("idle")).await;
+        assert_eq!(frame_soon(&mut off).await, None);
+        say(&mut off, json!({ "op": "ping", "every": 15, "quiet": false })).await;
+        assert_eq!(first_frame(&mut off).await, list("idle"));
+        assert_eq!(first_frame(&mut off).await, json!({ "ev": "pong" }));
+        playdown.say(list("working")).await;
+        assert_eq!(first_frame(&mut off).await, list("working"));
+    }
+
+    #[tokio::test]
+    async fn a_large_message_may_come_in_parts() {
+        let (s, mut playdown) = server_and_playdown(false).await;
+        let mut app = s.connected(&format!("/ws?dt={}", s.app(Access::Full).await), &[]).await;
+        let whole = json!({ "op": "ui_send", "id": "s1", "text": "hi", "cid": "c-1", "files": [{ "name": "a", "mime": "b", "data": "x".repeat(300) }] });
+        let text = whole.to_string();
+        let (a, b) = text.split_at(200);
+        say(&mut app, json!({ "op": "part", "k": "1", "i": 0, "n": 2, "d": a })).await;
+        assert_eq!(first_frame(&mut app).await, json!({ "ev": "part", "k": "1", "i": 0 }));
+        // What is small goes between.
+        say(&mut app, json!({ "op": "ping", "every": 120 })).await;
+        assert_eq!(first_frame(&mut app).await, json!({ "ev": "pong" }));
+        say(&mut app, json!({ "op": "part", "k": "1", "i": 1, "n": 2, "d": b })).await;
+        assert_eq!(playdown.next("ui_send").await, whole);
+
+        // A device that may look only gains nothing by it.
+        let mut looks = s.connected(&format!("/ws?dt={}", s.app(Access::View).await), &[]).await;
+        say(&mut looks, json!({ "op": "part", "k": "1", "i": 0, "n": 1, "d": text })).await;
+        assert_eq!(first_frame(&mut looks).await["ev"], "part");
+        assert_eq!(first_frame(&mut looks).await["why"], "readonly");
     }
 
     #[tokio::test]
@@ -2480,10 +2762,14 @@ mod tests {
     fn a_silent_connection_is_let_go_after_three_missed_questions() {
         let t0 = std::time::Instant::now();
         let secs = std::time::Duration::from_secs;
-        assert!(!idle_expired(t0, t0 + secs(44)));
-        assert!(idle_expired(t0, t0 + secs(46)));
+        assert!(!idle_expired(t0, t0 + secs(44), idle_limit(None)));
+        assert!(idle_expired(t0, t0 + secs(46), idle_limit(None)));
         // A clock that steps back does not close anything.
-        assert!(!idle_expired(t0 + secs(5), t0));
+        assert!(!idle_expired(t0 + secs(5), t0, IDLE_LIMIT));
+        // An app that asks less often gets three as well, up to 15 minutes.
+        assert_eq!(idle_limit(Some(1)), IDLE_LIMIT);
+        assert_eq!(idle_limit(Some(120)), secs(360));
+        assert_eq!(idle_limit(Some(u64::MAX)), secs(900));
         // The page asks every 10 seconds and an app every 15: three fit.
         assert!(IDLE_LIMIT >= secs(45) && IDLE_CHECK < IDLE_LIMIT);
     }
@@ -2899,6 +3185,43 @@ mod tests {
         for outside in [dir.join("b.txt"), open.join("link"), open.join("../b.txt"), dir.join("none"), dir.join("openx")] {
             assert_eq!(file(&s, &token, &outside, &[]).await.0, 403, "{outside:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_app_gets_the_list_of_a_folder_it_may_read() {
+        let s = server().await;
+        let full = s.app(Access::Full).await;
+        let dir = std::env::temp_dir().join(format!("playdown-remote-test-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("open")).unwrap();
+        std::fs::write(dir.join("open/a.txt"), "in").unwrap();
+        std::fs::write(dir.join("b.txt"), "out").unwrap();
+        let ask = |token: String, root: std::path::PathBuf| {
+            let url = reqwest::Url::parse_with_params(&format!("{}/files", s.base), [("dt", token.as_str()), ("root", root.to_str().unwrap())]).unwrap();
+            async move {
+                let res = reqwest::get(url).await.unwrap();
+                (res.status().as_u16(), res.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let (status, all) = ask(full.clone(), dir.clone()).await;
+        assert_eq!((status, all["files"].as_array().unwrap().len(), &all["bytes"]), (200, 2, &json!(5)));
+        // The version is the one `/file` names.
+        let f = all["files"][1].clone();
+        assert_eq!(f[0], "open/a.txt");
+        let tag = file(&s, &full, &dir.join("open/a.txt"), &[]).await.1["etag"].to_str().unwrap().to_string();
+        assert_eq!(tag, format!("\"{:x}-{:x}\"", f[1].as_u64().unwrap(), f[2].as_u64().unwrap()));
+        assert_eq!(ask(full.clone(), dir.join("b.txt")).await.0, 400);
+        assert_eq!(ask(full.clone(), dir.join("none")).await.0, 404);
+        assert_eq!(ask("junk".into(), dir.clone()).await.0, 401);
+        // The home folder is not walked, nor what is around it.
+        let home = std::path::PathBuf::from(home_folder().unwrap());
+        assert_eq!(ask(full.clone(), home.clone()).await.0, 400);
+        assert_eq!(ask(full.clone(), home.parent().unwrap().to_path_buf()).await.0, 400);
+
+        let look = s.app(Access::View).await;
+        *s.hub.last_workspaces.lock().unwrap() = Some(json!({ "ev": "workspaces", "workspaces": [{ "root": dir.join("open") }] }).to_string());
+        assert_eq!(ask(look.clone(), dir.join("open")).await.0, 200);
+        assert_eq!(ask(look, dir.clone()).await.0, 403);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

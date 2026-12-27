@@ -32,8 +32,8 @@ pub fn open_folders(line: Option<&str>) -> Vec<String> {
     rows.iter().filter_map(|w| w["root"].as_str()).filter(|r| !r.is_empty()).map(str::to_string).collect()
 }
 
-/// The file to read. `only`: the folders it has to be in.
-async fn allowed(path: &str, only: Option<&[String]>) -> Result<PathBuf, (StatusCode, &'static str)> {
+/// The file (or folder) to read. `only`: the folders it has to be in.
+pub async fn allowed(path: &str, only: Option<&[String]>) -> Result<PathBuf, (StatusCode, &'static str)> {
     if !Path::new(path).is_absolute() {
         return Err((StatusCode::BAD_REQUEST, "not a full path"));
     }
