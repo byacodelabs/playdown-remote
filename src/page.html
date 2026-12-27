@@ -521,6 +521,10 @@
   .div span { padding: 0 10px; }
   .div.day { margin: 14px 0 10px; }
   .ptime { color: #6e7681; font-size: 11px; text-align: right; margin: -5px 4px 9px 0; }
+  .ptime button {
+    background: none; border: none; color: #8b949e; font: inherit; font-size: 12px;
+    padding: 9px 11px; margin: -9px 0;
+  }
   .more {
     display: block; width: 100%; background: none; border: none; color: #58a6ff; font: inherit; font-size: 13px;
     padding: 11px 10px; margin: 0 0 6px; text-align: center;
@@ -1957,12 +1961,16 @@
   let wantNewChat = false, wantUi = true, knownIds = null, newTimer;
   // Ask Playdown to open something and jump to the session that appears.
   function expectNew(req) {
+    forking = null;
     if (!online()) return;
     wantNewChat = true;
     wantUi = !req.terminal; // Resume can open the session in a terminal instead
     knownIds = sessions.map((x) => x.id);
     clearTimeout(newTimer);
-    newTimer = setTimeout(() => { wantNewChat = false; knownIds = null; }, 20000);
+    newTimer = setTimeout(() => {
+      wantNewChat = false; knownIds = null;
+      if (forking) { forking = null; flash("Playdown did not open the fork."); }
+    }, 20000);
     ws.send(JSON.stringify(req));
   }
 
@@ -2502,7 +2510,18 @@
         u.setAttribute("data-pin", String(t.u || "").trim() || (nPics ? "🖼 Picture" : "Attached files"));
       }
       box.appendChild(u);
-      if (t.ts) { const tm = ce("div", "ptime", clock(t.ts)); tm.title = fullTime(t.ts); box.appendChild(tm); }
+      const can = canFork(t);
+      if (t.ts || can) {
+        const tm = ce("div", "ptime");
+        if (can) {
+          const f = ce("button", "", "Fork");
+          f.setAttribute("aria-label", "Fork the session from this message");
+          f.onclick = () => askFork(t);
+          tm.appendChild(f);
+        }
+        if (t.ts) { tm.appendChild(ce("span", "", clock(t.ts))); tm.title = fullTime(t.ts); }
+        box.appendChild(tm);
+      }
     }
     if (t.div != null) {
       const d = ce("div", "div");
@@ -3301,6 +3320,45 @@
     restTimer = setTimeout(() => {
       if (view === "chat" && !touching && $("chatScroll").scrollTop < 300) loadOlder();
     }, 160);
+  }
+
+  // ---- fork: a new chat from an earlier message ----
+  let forking = null; // the fork asked for: { cid, text, note }
+  const FORK_NO = {
+    gone: "This message is not in the chat any more.",
+    unloaded: "What came before this message is not loaded in Playdown. Fork from a later message.",
+    empty: "Send a message first: this session has nothing to fork yet.",
+  };
+  function canFork(t) { return !VIEW_ONLY && !!(chat.meta && chat.meta.fork) && !!t.k && t.div == null; }
+  function askFork(t) {
+    openSheet("Fork the session?", [
+      el("div", { className: "note", textContent: "Opens a new chat that keeps everything before this message. The message goes back into the text box, so you can change it first. This chat stays as it is." }),
+      el("div", { className: "btns" }, [
+        el("button", { textContent: "Cancel", onclick: closeSheet }),
+        el("button", { className: "primary", textContent: "Fork", onclick: () => { closeSheet(); fork(t); } }),
+      ]),
+    ]);
+  }
+  function fork(t) {
+    if (!online() || !chat.id) return flash("Not connected to Playdown");
+    const row = sessions.filter((x) => x.id === chat.id)[0];
+    const cid = "fork-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+    const req = { op: "ui_open", fork: { id: chat.id, k: t.k }, cid };
+    if (row && row.ws) req.ws = row.ws; // the window that has this chat
+    expectNew(req);
+    const text = t.u == null ? "" : String(t.u);
+    const long = text.length > 6000; // Playdown sends no more of a message
+    forking = {
+      cid, text: long ? text.slice(0, 6000) : text,
+      note: long ? "Only the first part of this long message was put back." : t.i || (t.fl && t.fl.length) ? "Add the pictures and files again: only the text was put back." : "",
+    };
+  }
+  function onAck(ev) {
+    if (!forking || ev.cid !== forking.cid || ev.ok) return;
+    forking = null;
+    wantNewChat = false; knownIds = null;
+    clearTimeout(newTimer);
+    flash(FORK_NO[ev.why] || "Playdown could not fork this session.");
   }
 
   function onUi(ev) {
@@ -5052,6 +5110,9 @@
           const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0 && isUi(x) === wantUi)[0];
           if (fresh) {
             wantNewChat = false; knownIds = null;
+            const f = forking;
+            forking = null;
+            if (f) { drafts[fresh.id] = f.text; if (f.note) flash(f.note); }
             if (isUi(fresh)) openChat(fresh.id); else openSession(fresh.id);
           }
         }

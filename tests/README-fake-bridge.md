@@ -252,6 +252,9 @@ chat") in window `ws` (main when absent or unknown), about half a second
 later; `resume` = a Claude session id: the chat already open on it is only
 focused (no new row), otherwise a chat on that session opens with the
 session's title; with `terminal: true` it opens in an agent terminal.
+With `fork {id, k}` (`meta.fork` says it can): a chat "Fork: ..." with the
+turns before that message; when the message is gone, `ui_ack` with the `cid` of
+the request, `ok: false` and `why: "gone"`.
 `open {ws, agent: true}`: a terminal with `agent: true` and title `claude`.
 `rename {id, name}` and `close {id}` work on chats as on terminals (name
 cleaned to one line of at most 80 characters; empty restores the automatic

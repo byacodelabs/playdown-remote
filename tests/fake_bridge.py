@@ -486,6 +486,7 @@ class Chat:
              "ultraOk": self.ultra_ok, "wfs": [], "bg": []}
         if not OLD:
             m["sid"] = self.sid
+            m["fork"] = True  # `ui_open` takes `fork`
         if W5:
             # S-D10: the context window of the model (tok of it = Context %), and the start.
             m["ctx"] = 200000
@@ -2314,6 +2315,26 @@ async def finish_soon(chat):
 UUID = __import__("re").compile(r"[0-9a-fA-F-]{36}")
 
 
+async def ui_fork(m):
+    """`ui_open` with `fork {id, k}`: a new chat with the turns before that
+    message, or `ui_ack` with why there is none."""
+    f = m["fork"] if isinstance(m["fork"], dict) else {}
+    chat = CHATS.get(f.get("id")) if isinstance(f.get("id"), str) else None
+    at = next((i for i, t in enumerate(chat.turns) if t["k"] == f.get("k") and "u" in t), None) if chat else None
+    await asyncio.sleep(0.5)
+    if at is None:
+        print("UI_OPEN fork refused", dumps(f), flush=True)
+        if chat and isinstance(m.get("cid"), str):
+            await to_watchers(chat.id, {"ev": "ui_ack", "id": chat.id, "cid": m["cid"], "ok": False, "why": "gone"})
+        return
+    cid = new_id("c")
+    CHATS[cid] = new = Chat(cid, f"Fork: {chat.title}", f"00000000-0000-4000-8000-{int(cid[1:]):012d}", chat.ws, 0)
+    new.turns = [dict(t) for t in chat.turns[:at]]
+    new.next_key = len(new.turns)
+    print("UI_OPEN fork of", chat.id, f"at={at}", "->", cid, new.ws, flush=True)
+    await lists_changed()
+
+
 async def long_turn(chat, steps):
     """A turn like those of a long task: many finished steps, one that runs,
     and text that grows. Every so often a step ends and another starts."""
@@ -2613,7 +2634,7 @@ async def serve2(conn, r, w):
             await to_watchers(m.get("id"), {"ev": "ui_steps", "id": m.get("id"), "tool": m.get("tool"), "agent": m.get("agent"),
                                             "count": 12, "steps": [f"step {i}" for i in range(12)]}, also=conn)
         elif op == "ui_open":
-            await ui_open(m)
+            await (ui_fork(m) if m.get("fork") is not None and not OLD else ui_open(m))
         elif op == "client_gone":
             gone = unwatch(conn, m.get("cid"))
             print("GONE", m.get("cid"), f"(watches stopped: {len(gone)})" if gone else "", flush=True)

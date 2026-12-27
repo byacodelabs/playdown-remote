@@ -293,6 +293,9 @@ A session marked **UI** opens as a chat instead of a terminal:
   and commands that are running, what they do and for how long; tap it for the
   list, and a row there to jump to its card. Background tasks that end show as
   one line (`Agent "…" finished`, `Command "…" Exit code 1`).
+- **Fork**: under each of your messages, opens a new chat that keeps everything
+  before that message, with the message back in the text box to change and send
+  again. The chat you are in stays as it is. Needs Playdown v0.41.0.
 - **+ Claude chat** in the list starts a new chat session on the computer.
   Chat sessions run on the computer only, and are not shown in Telegram.
 - **`--view-only`**: you can read the chat but not send, answer or change
