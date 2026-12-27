@@ -57,6 +57,8 @@ every half second):
     busy on | busy off      refuse ui_send with ui_ack why=busy, or not
     stream on | stream off  pause the streaming chat
     rewind <chat> <n>       keep only the first n turns (a rewind or fork)
+    long <chat> <n>|off     a turn of n steps that Claude goes on writing, 4
+                            times a second, or its end
     !close <ws>             that Playdown window was closed
     status <id> <st>        set a session's status: idle|working|blocked|done
     pend <chat> <kind>      re-arm the chat's pending request:
@@ -484,6 +486,7 @@ class Chat:
              "ultraOk": self.ultra_ok, "wfs": [], "bg": []}
         if not OLD:
             m["sid"] = self.sid
+            m["fork"] = True  # `ui_open` takes `fork`
         if W5:
             # S-D10: the context window of the model (tok of it = Context %), and the start.
             m["ctx"] = 200000
@@ -896,6 +899,11 @@ async def poll_cmd():
                 chat = CHATS[words[1]]
                 del chat.turns[int(words[2]):]
                 await to_watchers(chat.id, chat.ui(frm=0, whole=True))
+            elif words[:1] == ["long"] and len(words) == 3 and words[1] in CHATS:
+                if words[2] == "off":
+                    CHATS[words[1]].busy = False
+                else:
+                    asyncio.ensure_future(long_turn(CHATS[words[1]], int(words[2])))
             elif c.startswith("!close "):
                 ws = words[1]
                 ROOTS.pop(ws, None)
@@ -2307,6 +2315,57 @@ async def finish_soon(chat):
 UUID = __import__("re").compile(r"[0-9a-fA-F-]{36}")
 
 
+async def ui_fork(m):
+    """`ui_open` with `fork {id, k}`: a new chat with the turns before that
+    message, or `ui_ack` with why there is none."""
+    f = m["fork"] if isinstance(m["fork"], dict) else {}
+    chat = CHATS.get(f.get("id")) if isinstance(f.get("id"), str) else None
+    at = next((i for i, t in enumerate(chat.turns) if t["k"] == f.get("k") and "u" in t), None) if chat else None
+    await asyncio.sleep(0.5)
+    if at is None:
+        print("UI_OPEN fork refused", dumps(f), flush=True)
+        if chat and isinstance(m.get("cid"), str):
+            await to_watchers(chat.id, {"ev": "ui_ack", "id": chat.id, "cid": m["cid"], "ok": False, "why": "gone"})
+        return
+    cid = new_id("c")
+    CHATS[cid] = new = Chat(cid, f"Fork: {chat.title}", f"00000000-0000-4000-8000-{int(cid[1:]):012d}", chat.ws, 0)
+    new.turns = [dict(t) for t in chat.turns[:at]]
+    new.next_key = len(new.turns)
+    print("UI_OPEN fork of", chat.id, f"at={at}", "->", cid, new.ws, flush=True)
+    await lists_changed()
+
+
+async def long_turn(chat, steps):
+    """A turn like those of a long task: many finished steps, one that runs,
+    and text that grows. Every so often a step ends and another starts."""
+    chat.busy, chat.done = True, False
+    step = lambda i, s: {"t": "tool", "id": f"{chat.id}-s{i}", "n": "Bash", "v": "Ran", "d": f"step {i}", "s": s,
+                         "cmd": f"make step-{i}", "out": (f"line {i} of what the tool printed\n" * 40)[:1000]}
+    turn = {"k": chat.key(), "d": False, "ts": now_ms(), "u": f"Do all {steps} steps", "rows": [step(i, "ok") for i in range(steps)]}
+    turn["rows"].append({"t": "text", "x": "Now"})
+    chat.turns.append(turn)
+    ix, n = len(chat.turns) - 1, 0
+    await lists_changed()
+    while chat.busy and CHATS.get(chat.id) is chat:
+        n += 1
+        if n % 8 == 0:
+            for r in turn["rows"]:
+                if r.get("s") == "run":
+                    r["s"] = "ok"
+            turn["rows"] += [step(len(turn["rows"]), "run"), {"t": "text", "x": f"After {n}:"}]
+        else:
+            turn["rows"][-1]["x"] += f" word{n}"
+        await to_watchers(chat.id, chat.ui(frm=ix))
+        await asyncio.sleep(0.25)
+    for r in turn["rows"]:
+        if r.get("s") == "run":
+            r["s"] = "ok"
+    turn.update({"d": True, "te": now_ms(), "ms": n * 250})
+    chat.done = True
+    await to_watchers(chat.id, chat.ui(frm=ix))
+    await lists_changed()
+
+
 async def ui_open(m):
     """`ui_open {ws?, resume?, title?, terminal?}`, as Playdown: a new chat
     ("New chat", or `title`) in window `ws` (main when absent or unknown).
@@ -2575,7 +2634,7 @@ async def serve2(conn, r, w):
             await to_watchers(m.get("id"), {"ev": "ui_steps", "id": m.get("id"), "tool": m.get("tool"), "agent": m.get("agent"),
                                             "count": 12, "steps": [f"step {i}" for i in range(12)]}, also=conn)
         elif op == "ui_open":
-            await ui_open(m)
+            await (ui_fork(m) if m.get("fork") is not None and not OLD else ui_open(m))
         elif op == "client_gone":
             gone = unwatch(conn, m.get("cid"))
             print("GONE", m.get("cid"), f"(watches stopped: {len(gone)})" if gone else "", flush=True)
