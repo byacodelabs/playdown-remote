@@ -386,7 +386,8 @@ This is pattern matching, not a guarantee:
 - **Files to keep** (`/file`): an app can copy a file to the phone, but only
   one it could read already. One that may look only gets files inside the
   folders open in Playdown, by where a path really leads. Removing the device,
-  or changing what it may do, stops a file on its way.
+  or changing what it may do, stops a file on its way. A list of a folder's
+  files (`/files`) follows the same rule.
 - **The computer's network for an app** (`/tunnel`): an app with full access
   can open connections from this computer, to its VPN and to `localhost` too,
   so a site only this computer reaches opens on the phone. It gives nothing a
@@ -452,7 +453,7 @@ What a native app needs to pair and to connect. The port is the companion's
 **`GET /info`** needs no key and tells nothing secret:
 
 ```json
-{ "name": "my-mac", "proto": 8, "version": "0.10.0", "pairing": true }
+{ "name": "my-mac", "proto": 12, "version": "0.10.0", "pairing": true }
 ```
 
 `name` is the computer's host name without its domain, or the name given with
@@ -724,6 +725,74 @@ From proto 8 on:
   with the rest, or 200 with the whole file when it changed since. 400 not a
   full path, or not a file; 401 not a paired app; 403 not allowed (the text
   says why); 404 no such file; 503 sixteen files are on their way already.
+
+From proto 9 on:
+
+- **The files of a project.** `GET /files?dt=<token>&root=<full path>` answers
+  `{"files": [["src/a.rs", <size>, <written, ns>], …], "bytes": <all>,
+  "skipped": <names that are not UTF-8>}`, for an app that keeps a copy and
+  gets only what changed. Size and time are the two halves of the ETag of
+  `/file` (there in hex). Left out: what git ignores, `.git`, `node_modules`
+  and the other folders Playdown's file tree leaves out. 400 not a folder; 401
+  not a paired app; 403 not allowed; 404 no such folder; 413 more than 100,000
+  files; 503 two lists are being made already.
+
+From proto 10 on:
+
+- **A chat in parts.** An app that adds `"first":<1 … 50>` to its v2
+  `ui_attach` gets less of a chat, made by the companion from what Playdown
+  sends, so any Playdown with chat sync v2 will do. Without `first` nothing
+  changes, also for other connections that show the same chat.
+
+  ```json
+  → { "op": "ui_attach", "id": "s1", "v": 2, "first": 10, "have": [[41,"1x9f"],[42,"k2p0",120]] }
+  ← { "ev": "ui", "id": "s1", "part": true, "n": 43, "win": [[33,"…"], …, [42,"…"]], "turns": [ … ], "meta": { … } }
+  ```
+
+  - The first answer has only the newest `first` turns (those `have` does not
+    name with the same hash), and `win` names only turns from there on. Older
+    ones are asked for with `ui_page`.
+  - `cut` in a turn: it is very long, and so many of its first rows were left
+    out. In `have`, a third number says how many rows the app's copy lacks.
+    `{"op":"ui_page","id","before":<ix + 1>,"n":1,"have":[],"whole":true}`
+    brings that turn with all of them; its answer carries `"whole":true`.
+  - A page or a first answer stops at about 300 KB, always with one turn at
+    least, so it can hold fewer turns than asked for.
+  - After that a turn that changed comes as
+    `{"ix","h","b","c"?,"p":[[path, step, value], …]}`: the steps `p` turn the
+    version with hash `b` into the one with hash `h` (`c`: its `cut`). `path`
+    is a list of keys and positions; the steps are 0 set, 1 append to the
+    text, 2 shorten the list to so many, 3 remove the key, 4 drop so many
+    from the start of the list. `mp` is the same for the last `meta`.
+    `pending` and `cmds` come only when they changed. When `b` is not the
+    version the app has, it leaves the change out and asks again with
+    `ui_attach`.
+
+From proto 11 on:
+
+- **A large request in parts.** Any request of an app may be cut into pieces
+  of its JSON text: `{"op":"part","k":<name>,"i":<0 …>,"n":<how many>,"d":<text>}`,
+  in order. Each is answered with `{"ev":"part","k","i"}`, so the app sees how
+  far it is, keeps only a few on their way, and other requests go between
+  them. With the last one the request is handled as if it had come at once.
+  `{"ev":"part","k","ok":false}`: a part was missing or there is too much
+  (20 MB); it may start again at 0.
+- **Asking less often.** `{"op":"ping","every":<seconds>}` says how often the
+  app asks. The connection counts as gone after three times that (45 seconds
+  at least, 15 minutes at most), so an app off screen need not keep the
+  phone's radio awake.
+
+From proto 12 on:
+
+- **Off screen.** With `"quiet":true` in `ping` the connection gets a
+  `sessions` list only, and at once, when a session starts to wait
+  (`blocked`), stops waiting, or finishes (`working` → `done`); a changed
+  `workspaces` list goes just before it. The app may have missed that the
+  session was at work, so a list with a finished one carries
+  `"was":{"<id>":"working"}`. The other lists are held. A `ping` without
+  `quiet` ends it: the newest held lists follow, then the `pong`. The first
+  list of a connection, and one asked for with `{"op":"sessions"}`, always
+  go out.
 
 ## How it works
 
