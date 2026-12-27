@@ -180,6 +180,7 @@ echo 'thumbs c1'   > $D/cmd   # c1-last thumbnails "" for 2 s
 echo 'pics off'    > $D/cmd   # ui_pic unanswered (pics on); steps off|on for ui_steps
 echo 'nack big'    > $D/cmd   # the next ui_send: ui_ack why=big (readonly|busy|starting|empty|gone)
 echo 'ultraok c1 off' > $D/cmd  # meta.ultraOk false
+echo 'long c1 150' > $D/cmd  # a turn of 150 steps that goes on being written, 4 times a second; long c1 off ends it
 ```
 
 ### Session extras (wave 2 of playdown-mobile)

@@ -265,7 +265,10 @@ A session marked **UI** opens as a chat instead of a terminal:
 
 - **Conversation**: your messages, Claude's replies (basic Markdown), and tool
   cards you can tap open (commands and their output, diffs, to-do lists,
-  subagents nested inside their parent).
+  subagents nested inside their parent). It opens with the newest messages;
+  scroll up, or tap **Show earlier messages**, for the ones before. Of a very
+  long reply the first steps are left out until you tap **Show N earlier
+  steps**.
 - **Needs you**: a permission card (Yes, Yes and don't ask again, or No with
   an optional reason), a question card, or a plan to approve. The session
   shows up under **NEEDS YOU** in the list, like a blocked terminal.
@@ -296,7 +299,9 @@ A session marked **UI** opens as a chat instead of a terminal:
   anything.
 
 All of the text comes from a model, so the page only ever shows it as text.
-Playdown builds the chat for the phone only while a phone has it open. The
+Playdown builds the chat for the phone only while a phone has it open, and of a
+reply that is being written only what changed is sent (with an older Playdown
+the whole reply, several times a second). The
 details are in Playdown's `BRIDGE_PROTOCOL.md` ("Chat-UI sessions"); what an
 app adds to keep its own copy of a chat (chat sync v2) is under
 [For apps](#for-apps). To try an app without Playdown, see
@@ -596,7 +601,7 @@ From proto 4 on:
     most 16 characters is left out), so Playdown answers with only the turns
     the app lacks. That holds for the first attach and for every attach
     again. Without `v:2` or `have`, or over 8 KiB, it is the old attach and
-    the whole window comes back. While a page or an older app watches the
+    the whole window comes back. While an older app or page watches the
     same chat, every attach is sent whole: those read each `ui` event as
     "the chat from `from` on" and would lose turns to a reply with only some.
     After a missed update (the connection fell behind) the chat is sent
@@ -618,7 +623,7 @@ From proto 4 on:
     without an answer.
   - The `ui_page` and `ui_ack` events go to every connection, as `ui`
     events do: keep the ones for the chat you show (`id`), and ignore events
-    you do not know. Older apps and the page do.
+    you do not know. Older apps do.
 
 From proto 5 on:
 
@@ -741,7 +746,7 @@ From proto 9 on:
 
 From proto 10 on:
 
-- **A chat in parts.** An app that adds `"first":<1 … 50>` to its v2
+- **A chat in parts.** The page does this too. An app that adds `"first":<1 … 50>` to its v2
   `ui_attach` gets less of a chat, made by the companion from what Playdown
   sends, so any Playdown with chat sync v2 will do. Without `first` nothing
   changes, also for other connections that show the same chat.

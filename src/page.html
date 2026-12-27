@@ -521,6 +521,11 @@
   .div span { padding: 0 10px; }
   .div.day { margin: 14px 0 10px; }
   .ptime { color: #6e7681; font-size: 11px; text-align: right; margin: -5px 4px 9px 0; }
+  .more {
+    display: block; width: 100%; background: none; border: none; color: #58a6ff; font: inherit; font-size: 13px;
+    padding: 11px 10px; margin: 0 0 6px; text-align: center;
+  }
+  .more:disabled { color: #6e7681; }
   .md { font-size: 15px; line-height: 1.5; word-break: break-word; -webkit-user-select: text; user-select: text; margin-bottom: 8px; }
   .md p { margin: 0 0 8px; }
   .md p:last-child, .md ul:last-child { margin-bottom: 0; }
@@ -1948,7 +1953,7 @@
   // Playdown sends a small flat description (see BRIDGE_PROTOCOL.md, "Chat-UI
   // sessions"); everything in it is text a model wrote, so it is only ever put
   // in the page with textContent - never innerHTML.
-  const chat = { id: null, turns: [], meta: null, cmds: [], pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false, steps: {}, asked: {}, starts: {}, rx: 0 };
+  const chat = { id: null, turns: [], meta: null, cmds: [], pending: [], offset: 0, nodes: [], opened: new Set(), stick: true, seen: false, wait: false, steps: {}, asked: {}, starts: {}, rx: 0, parts: false, older: 0, ask: 0, bad: 0 };
   let wantNewChat = false, wantUi = true, knownIds = null, newTimer;
   // Ask Playdown to open something and jump to the session that appears.
   function expectNew(req) {
@@ -2497,30 +2502,50 @@
         u.setAttribute("data-pin", String(t.u || "").trim() || (nPics ? "🖼 Picture" : "Attached files"));
       }
       box.appendChild(u);
-      if (t.ts) {
-        const tm = ce("div", "ptime", clock(t.ts));
-        tm.title = fullTime(t.ts);
-        box.appendChild(tm);
-      }
+      if (t.ts) { const tm = ce("div", "ptime", clock(t.ts)); tm.title = fullTime(t.ts); box.appendChild(tm); }
     }
     if (t.div != null) {
       const d = ce("div", "div");
       d.appendChild(ce("span", "", t.div));
       box.appendChild(d);
     } else {
-      (t.rows || []).forEach((r, i) => { const n = rowNode(r, idx + ":" + i); if (n) box.appendChild(n); });
-      if (t.d) {
-        const parts = [];
-        if (t.te) parts.push(clock(t.te));
-        if (t.ms) parts.push(t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms");
-        if (parts.length) {
-          const m = ce("div", "tmeta", parts.join(" \u00b7 "));
-          if (t.te) m.title = fullTime(t.te);
-          box.appendChild(m);
-        }
+      if (t.cut) {
+        const b = ce("button", "more", "Show " + t.cut + " earlier step" + (t.cut === 1 ? "" : "s"));
+        b.onclick = () => askWhole(idx, b);
+        box.appendChild(b);
       }
+      box.rowEls = (t.rows || []).map((r, i) => box.appendChild(rowEl(t, idx, i)));
+      box.foot = box.appendChild(footEl(t));
     }
     return box;
+  }
+  // Row `i` of a turn. Rows that show nothing keep their place, so that each
+  // can be drawn again by itself (`redrawRows`). A turn may lack its first
+  // rows (`cut`): what is open is remembered by the place in the whole turn.
+  function rowEl(t, idx, i) {
+    return rowNode(t.rows[i], idx + ":" + (i + (t.cut || 0))) || document.createComment("");
+  }
+  function footEl(t) {
+    const parts = [];
+    if (t.d && t.te) parts.push(clock(t.te));
+    if (t.d && t.ms) parts.push(t.ms >= 1000 ? Math.round(t.ms / 1000) + "s" : t.ms + "ms");
+    if (!parts.length) return document.createComment("");
+    const m = ce("div", "tmeta", parts.join(" \u00b7 "));
+    if (t.te) m.title = fullTime(t.te);
+    return m;
+  }
+  // Only the rows that changed, and the line below them. In a long turn that
+  // is a lot less to draw, several times a second, than all of it.
+  function redrawRows(box, t, idx, rows) {
+    for (const i of rows) {
+      const n = rowEl(t, idx, i), was = box.rowEls[i];
+      if (was) box.replaceChild(n, was);
+      else box.insertBefore(n, box.foot);
+      box.rowEls[i] = n;
+    }
+    const f = footEl(t);
+    box.replaceChild(f, box.foot);
+    box.foot = f;
   }
 
   function nearBottom() {
@@ -2534,18 +2559,42 @@
   }
 
   function renderTurnsFrom(from, force) {
+    drawTurns(() => {
+      const root = $("chatScroll");
+      while (chat.nodes.length > from) root.removeChild(chat.nodes.pop());
+      for (let i = from; i < chat.turns.length; i++) {
+        const n = turnNode(chat.turns[i], chat.offset + i);
+        root.appendChild(n);
+        chat.nodes.push(n);
+      }
+    }, force);
+  }
+  // `marks`: which turns changed, by their place in `chat.turns`: a list of
+  // rows, or `true` for all of it.
+  function renderMarked(marks) {
+    drawTurns(() => {
+      const root = $("chatScroll");
+      while (chat.nodes.length > chat.turns.length) root.removeChild(chat.nodes.pop());
+      for (let i = 0; i < chat.turns.length; i++) {
+        const what = marks[i], was = chat.nodes[i], t = chat.turns[i];
+        if (was && !what) continue;
+        if (was && what !== true && was.rowEls) { redrawRows(was, t, chat.offset + i, what); continue; }
+        const n = turnNode(t, chat.offset + i);
+        if (was) root.replaceChild(n, was);
+        else root.appendChild(n);
+        chat.nodes[i] = n;
+      }
+    }, true);
+  }
+  function drawTurns(draw, force) {
     const root = $("chatScroll");
     const stick = chat.stick = force ? chat.stick : nearBottom();
     const keepTop = root.scrollTop;
     const e = $("chatEmpty");
     if (e) e.className = chat.turns.length || !chat.seen ? "hide" : "";
     if (!chat.turns.length && chat.seen) e.textContent = "Say something to Claude to begin.";
-    while (chat.nodes.length > from) root.removeChild(chat.nodes.pop());
-    for (let i = from; i < chat.turns.length; i++) {
-      const n = turnNode(chat.turns[i], chat.offset + i);
-      root.appendChild(n);
-      chat.nodes.push(n);
-    }
+    draw();
+    drawOlder();
     if (stick) toBottom();
     else {
       root.scrollTop = keepTop;
@@ -2714,11 +2763,13 @@
   function svg(name, into) {
     into.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + CI[name] + "</svg>";
   }
-  let flashTimer;
+  // A short notice in the line under the text box. It stays its time, also
+  // when the chat goes on meanwhile.
+  let flashTimer = 0;
   function flash(msg) {
     $("cst").textContent = msg;
     clearTimeout(flashTimer);
-    flashTimer = setTimeout(drawBar, 3500);
+    flashTimer = setTimeout(() => { flashTimer = 0; drawBar(); }, 3500);
   }
   function drawBar() {
     const m = chat.meta;
@@ -2729,7 +2780,7 @@
       if (m.tok) sub.push((m.tok >= 1000 ? (m.tok / 1000).toFixed(1) + "k" : m.tok) + " tokens");
       if (m.cost) sub.push("$" + m.cost.toFixed(2));
     }
-    $("cst").textContent = m ? (m.starting ? "Starting Claude…" : m.busy ? "Working…" : sub.join(" · ")) : "";
+    if (!flashTimer) $("cst").textContent = m ? (m.starting ? "Starting Claude…" : m.busy ? "Working…" : sub.join(" · ")) : "";
     const err = $("cerr");
     if (m && m.err) { err.textContent = m.err; err.className = ""; } else err.className = "hide";
     if (!m) return;
@@ -3047,25 +3098,226 @@
     note.textContent = "Tap the picture to zoom";
   }
 
+  // ---- the chat in parts ----
+  // The companion makes less of a chat for who says `first` (src/shape.rs):
+  // the newest turns, and from then on only what changed in them. Older turns
+  // are asked for when you scroll up to them. An older Playdown sends a chat
+  // that cannot be made less: that goes to `onUi` as it always did.
+  const FIRST_TURNS = 20, OLDER_TURNS = 20;
+  // Watch the chat. `anew`: as if nothing of it were here.
+  function attachChat(anew) {
+    if (!online() || !chat.id) return;
+    const have = [];
+    if (!anew) {
+      for (let i = Math.max(0, chat.turns.length - 50); i < chat.turns.length; i++) {
+        const t = chat.turns[i];
+        if (t.h) have.push(t.cut ? [chat.offset + i, t.h, t.cut] : [chat.offset + i, t.h]);
+      }
+    }
+    chat.wait = true;
+    chat.asked = {};
+    chat.older = 0;
+    chat.ask = Date.now();
+    ws.send(JSON.stringify({ op: "ui_attach", id: chat.id, v: 2, first: Math.max(FIRST_TURNS, have.length), have }));
+  }
+  // What is here does not fit what came: ask again, with nothing the second
+  // time, and not over and over.
+  function outOfStep() {
+    if (chat.wait) return;
+    chat.wait = true;
+    const id = chat.id, anew = chat.bad++ > 0;
+    setTimeout(() => { if (chat.id === id && chat.wait) attachChat(anew); }, Math.max(0, chat.ask + 1500 - Date.now()));
+  }
+
+  // Do the steps of a change, each [path, step, value]: 0 put, 1 add to the
+  // text, 2 shorten the list, 3 remove, 4 drop from the start of the list.
+  // Throws when a path leads nowhere: then it was made for something else.
+  function doSteps(root, steps) {
+    for (const s of steps) {
+      const path = s[0], end = path.length - 1;
+      let at = root;
+      for (let i = 0; i < end; i++) at = at[path[i]];
+      const key = path[end], old = at[key];
+      if (s[1] === 0) at[key] = s[2];
+      else if (s[1] === 3) delete at[key];
+      else if (s[1] === 1 && typeof old === "string") at[key] = old + s[2];
+      else if (s[1] === 2 && Array.isArray(old)) old.length = s[2];
+      else if (s[1] === 4 && Array.isArray(old)) old.splice(0, s[2]);
+      else throw new Error("step " + s[1]);
+    }
+  }
+  // The rows a change is about, or `true` when it is about more than rows.
+  function rowsOf(steps) {
+    const rows = [];
+    for (const s of steps) {
+      const k = s[0][0], i = s[0][1];
+      if (k === "d" || k === "te" || k === "ms" || k === "cost") continue;
+      if (k !== "rows" || i == null) return true;
+      if (rows.indexOf(i) < 0) rows.push(i);
+    }
+    return rows.sort((a, b) => a - b);
+  }
+
+  function onPart(ev) {
+    // The answer to an attach has all of `meta`; before it nothing fits.
+    if (chat.wait && !ev.meta) return;
+    chat.wait = false;
+    chat.parts = true;
+    const win = ev.win || [], n = ev.n || 0;
+    const low = win.length ? win[0][0] : n;
+    const held = chat.offset + chat.turns.length;
+    // The chat was started over or taken back, or turns between those here
+    // and the new ones are missing: only the window counts.
+    if ((n < held && low > chat.offset) || low > held || !chat.turns.length) forgetTurns(low);
+    if (n < chat.offset + chat.turns.length) chat.turns.length = Math.max(0, n - chat.offset);
+
+    const marks = {}, before = [], fresh = [];
+    let fits = true;
+    for (const t of ev.turns || []) {
+      const i = t.ix - chat.offset;
+      if (i < 0) { if (!t.p) before.push(t); continue; }
+      const old = chat.turns[i];
+      if (!t.p) {
+        if (i > chat.turns.length) { fits = false; break; }
+        chat.turns[i] = t;
+        marks[i] = true;
+        fresh.push(t);
+        continue;
+      }
+      if (!old || old.h !== t.b || (old.cut || 0) !== (t.c || 0)) { fits = false; continue; }
+      try {
+        doSteps(old, t.p);
+        old.h = t.h;
+      } catch (e) {
+        old.h = "";
+        fits = false;
+      }
+      const rows = rowsOf(t.p);
+      marks[i] = marks[i] === true ? true : rows;
+      fresh.push(rows === true ? old : { rows: rows.map((r) => old.rows[r]).filter(Boolean) });
+    }
+    try {
+      if (ev.meta) chat.meta = ev.meta;
+      else if (ev.mp) doSteps(chat.meta, ev.mp);
+    } catch (e) { fits = false; }
+    if (ev.pending) chat.pending = ev.pending;
+    if (ev.cmds) { chat.cmds = ev.cmds; drawCmds(); }
+    chat.links = chat.links || chatLinks(fresh).length > 0;
+    showChat(() => renderMarked(marks));
+    addBefore(before);
+
+    fits = fits && chat.offset + chat.turns.length === n &&
+      win.every((p) => p[0] < chat.offset || chat.turns[p[0] - chat.offset].h === p[1]);
+    if (fits) chat.bad = 0;
+    else outOfStep();
+  }
+  function forgetTurns(offset) {
+    const root = $("chatScroll");
+    while (chat.nodes.length) root.removeChild(chat.nodes.pop());
+    chat.turns = [];
+    chat.offset = offset;
+    chat.links = false;
+  }
+  // Older turns, right before those that are here. What is on the screen stays
+  // where it is: the browser does not see to that (Safari never does).
+  function addBefore(turns) {
+    const end = turns.length ? turns[turns.length - 1].ix : -1;
+    if (end !== chat.offset - 1 || turns[0].ix !== chat.offset - turns.length) return;
+    const root = $("chatScroll");
+    const tall = root.scrollHeight, top = root.scrollTop;
+    chat.turns = turns.concat(chat.turns);
+    chat.offset -= turns.length;
+    const nodes = turns.map((t, i) => turnNode(t, chat.offset + i));
+    const next = chat.nodes[0] || null;
+    for (const x of nodes) root.insertBefore(x, next);
+    chat.nodes = nodes.concat(chat.nodes);
+    // It was the first: whether a new day starts there shows only now.
+    if (next) {
+      const x = turnNode(chat.turns[nodes.length], chat.offset + nodes.length);
+      root.replaceChild(x, next);
+      chat.nodes[nodes.length] = x;
+    }
+    drawOlder();
+    root.scrollTop = top + (root.scrollHeight - tall);
+    if (!chat.links && chatLinks(turns).length) { chat.links = true; $("chatMain").className = "links"; }
+    schedulePin();
+  }
+
+  // The button above the oldest turn here. It is also "pressed" by scrolling
+  // up to it.
+  function drawOlder() {
+    const b = $("chatOlder");
+    if (!b) return;
+    b.className = chat.parts && chat.offset > 0 ? "more" : "hide";
+    b.textContent = chat.older ? "Loading earlier messages…" : "Show earlier messages";
+    b.disabled = !!chat.older;
+  }
+  function loadOlder() {
+    if (!chat.parts || chat.wait || chat.older || !(chat.offset > 0) || !online()) return;
+    const id = chat.id, asked = chat.older = Date.now();
+    drawOlder();
+    ws.send(JSON.stringify({ op: "ui_page", id, before: chat.offset, n: OLDER_TURNS, have: [] }));
+    setTimeout(() => {
+      if (chat.id !== id || chat.older !== asked) return;
+      chat.older = 0;
+      drawOlder();
+      flash("Could not load earlier messages.");
+    }, 10000);
+  }
+  // All of a turn that came without its first rows.
+  function askWhole(ix, b) {
+    if (!online() || chat.wait) return flash("Not connected to Playdown");
+    b.disabled = true;
+    b.textContent = "Loading earlier steps…";
+    ws.send(JSON.stringify({ op: "ui_page", id: chat.id, before: ix + 1, n: 1, have: [], whole: true }));
+    setTimeout(() => { if (b.parentNode) { b.disabled = false; b.textContent = "Show earlier steps"; } }, 10000);
+  }
+  let movedAt = 0, touching = false, restTimer;
+  function onPage(ev, tries) {
+    if (ev.id !== chat.id || chat.wait) return;
+    if (!tries) chat.rx = Date.now(); // running times count from when they came
+    const turns = ev.turns || [];
+    if (ev.whole) {
+      const t = turns[0], i = t ? t.ix - chat.offset : -1;
+      if (!chat.turns[i]) return;
+      chat.turns[i] = t;
+      chat.stick = false; // stay at the button that was tapped
+      const marks = {};
+      marks[i] = true;
+      return renderMarked(marks);
+    }
+    if (!chat.older || ev.before !== chat.offset) return;
+    // While the list still moves, Safari does not let its place be set.
+    if ((touching || Date.now() - movedAt < 150) && (tries || 0) < 25) {
+      setTimeout(() => onPage(ev, (tries || 0) + 1), 120);
+      return;
+    }
+    chat.older = 0;
+    addBefore(turns);
+    drawOlder();
+  }
+  function atRest() {
+    clearTimeout(restTimer);
+    restTimer = setTimeout(() => {
+      if (view === "chat" && !touching && $("chatScroll").scrollTop < 300) loadOlder();
+    }, 160);
+  }
+
   function onUi(ev) {
     if (ev.id !== chat.id) return;
     chat.rx = Date.now();
+    if (ev.part) return onPart(ev);
+    chat.parts = false;
     // Playdown sends the turns that changed, from index `from` on, in a window
     // that starts at turn `offset`. A change only fits the turns held here if
     // nothing was missed since: before the whole chat arrived, after updates
     // were lost, or once the window moved, it would land in the wrong place.
     const off = ev.offset || 0;
     if (ev.from > 0 && (chat.wait || off !== chat.offset || ev.from > chat.turns.length)) {
-      if (!chat.wait && online()) {
-        chat.wait = true;
-        chat.asked = {};
-        ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); // the whole chat again
-      }
+      if (!chat.wait) attachChat(true); // the whole chat again
       return;
     }
     chat.wait = false;
-    const first = !chat.seen;
-    chat.seen = true;
     const from = Math.max(0, Math.min(ev.from || 0, chat.turns.length));
     chat.offset = off;
     chat.turns = chat.turns.slice(0, from).concat(ev.turns || []);
@@ -3075,13 +3327,18 @@
     chat.meta = ev.meta || chat.meta;
     chat.pending = ev.pending || [];
     if (ev.cmds) { chat.cmds = ev.cmds; drawCmds(); } // sent only when the list changed
+    showChat(() => renderTurnsFrom(from, true));
+  }
+  function showChat(draw) {
+    const first = !chat.seen;
+    chat.seen = true;
     // Decide "following the bottom" before anything resizes the scroll area.
     chat.stick = first || nearBottom();
     $("chatMain").className = chat.links ? "links" : "";
     drawPending(false);
     drawBar();
     drawRunBar();
-    renderTurnsFrom(from, true);
+    draw();
     renderHeader();
     if (chat.stick) requestAnimationFrame(toBottom); // after the layout settles
   }
@@ -3098,6 +3355,7 @@
       chat.seen = false; chat.wait = true; chat.opened = new Set(); chat.steps = {}; chat.asked = {}; chat.starts = {}; pendSig = "";
       chat.cmds = [];
       chat.links = false;
+      chat.parts = false; chat.older = 0; chat.ask = 0; chat.bad = 0;
       $("chatMain").className = "";
       drawRunBar();
       $("pinRow").className = "hide";
@@ -3111,12 +3369,16 @@
       e.id = "chatEmpty";
       e.textContent = "Loading…";
       root.appendChild(e);
+      const b = ce("button", "hide");
+      b.id = "chatOlder";
+      b.onclick = loadOlder;
+      root.appendChild(b);
       $("pend").innerHTML = "";
     }
     current = id;
     $("composer").style.display = VIEW_ONLY ? "none" : "block";
     renderHeader();
-    if (online()) ws.send(JSON.stringify({ op: "ui_attach", id }));
+    attachChat();
   }
   function leaveChat() {
     closePic();
@@ -3153,7 +3415,16 @@
     $("modelBtn").addEventListener("click", openModels);
     $("micBtn").addEventListener("click", dictate);
     $("toBottom").addEventListener("click", () => { chat.stick = true; toBottom(); });
-    $("chatScroll").addEventListener("scroll", () => { if (nearBottom()) $("toBottom").classList.add("hide"); schedulePin(); });
+    $("chatScroll").addEventListener("scroll", () => {
+      if (nearBottom()) $("toBottom").classList.add("hide");
+      schedulePin();
+      movedAt = Date.now();
+      atRest();
+    });
+    const touch = (on) => () => { touching = on; if (!on) atRest(); };
+    $("chatScroll").addEventListener("touchstart", touch(true), { passive: true });
+    $("chatScroll").addEventListener("touchend", touch(false), { passive: true });
+    $("chatScroll").addEventListener("touchcancel", touch(false), { passive: true });
     $("pinned").addEventListener("click", () => { if (pinEl) pinEl.scrollIntoView({ block: "start", behavior: "smooth" }); });
   }
 
@@ -4723,8 +4994,8 @@
     ws.onopen = () => {
       clearTimeout(opening); heard(sock); keepAsking(sock);
       opened = true; $("conn").classList.add("up"); ws.send(JSON.stringify({ op: "sessions" }));
-      // A dropped connection forgets what we watched: ask for the whole chat again.
-      if (view === "chat" && chat.id) { chat.wait = true; chat.asked = {}; ws.send(JSON.stringify({ op: "ui_attach", id: chat.id })); }
+      // A dropped connection forgets what we watched: ask for the chat again.
+      if (view === "chat" && chat.id) attachChat();
       // A terminal is sent only to a connection that opened it, and this
       // one is new: start it over from the replay.
       if (view === "term" && current && term) {
@@ -4779,7 +5050,10 @@
         if (wantNewChat && knownIds) {
           // Only the kind asked for: a tab opened on the computer meanwhile is not it.
           const fresh = sessions.filter((x) => knownIds.indexOf(x.id) < 0 && isUi(x) === wantUi)[0];
-          if (fresh) { wantNewChat = false; knownIds = null; if (isUi(fresh)) openChat(fresh.id); else openSession(fresh.id); }
+          if (fresh) {
+            wantNewChat = false; knownIds = null;
+            if (isUi(fresh)) openChat(fresh.id); else openSession(fresh.id);
+          }
         }
         if (view === "list") renderList();
         renderHeader();
@@ -4789,6 +5063,10 @@
         onAnswer(ev);
       } else if (ev.ev === "ui") {
         onUi(ev);
+      } else if (ev.ev === "ui_page") {
+        onPage(ev);
+      } else if (ev.ev === "ui_ack") {
+        onAck(ev);
       } else if (ev.ev === "ui_pic") {
         onPic(ev);
       } else if (ev.ev === "ui_steps") {

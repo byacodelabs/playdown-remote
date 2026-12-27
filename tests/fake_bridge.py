@@ -57,6 +57,8 @@ every half second):
     busy on | busy off      refuse ui_send with ui_ack why=busy, or not
     stream on | stream off  pause the streaming chat
     rewind <chat> <n>       keep only the first n turns (a rewind or fork)
+    long <chat> <n>|off     a turn of n steps that Claude goes on writing, 4
+                            times a second, or its end
     !close <ws>             that Playdown window was closed
     status <id> <st>        set a session's status: idle|working|blocked|done
     pend <chat> <kind>      re-arm the chat's pending request:
@@ -896,6 +898,11 @@ async def poll_cmd():
                 chat = CHATS[words[1]]
                 del chat.turns[int(words[2]):]
                 await to_watchers(chat.id, chat.ui(frm=0, whole=True))
+            elif words[:1] == ["long"] and len(words) == 3 and words[1] in CHATS:
+                if words[2] == "off":
+                    CHATS[words[1]].busy = False
+                else:
+                    asyncio.ensure_future(long_turn(CHATS[words[1]], int(words[2])))
             elif c.startswith("!close "):
                 ws = words[1]
                 ROOTS.pop(ws, None)
@@ -2305,6 +2312,37 @@ async def finish_soon(chat):
 
 
 UUID = __import__("re").compile(r"[0-9a-fA-F-]{36}")
+
+
+async def long_turn(chat, steps):
+    """A turn like those of a long task: many finished steps, one that runs,
+    and text that grows. Every so often a step ends and another starts."""
+    chat.busy, chat.done = True, False
+    step = lambda i, s: {"t": "tool", "id": f"{chat.id}-s{i}", "n": "Bash", "v": "Ran", "d": f"step {i}", "s": s,
+                         "cmd": f"make step-{i}", "out": (f"line {i} of what the tool printed\n" * 40)[:1000]}
+    turn = {"k": chat.key(), "d": False, "ts": now_ms(), "u": f"Do all {steps} steps", "rows": [step(i, "ok") for i in range(steps)]}
+    turn["rows"].append({"t": "text", "x": "Now"})
+    chat.turns.append(turn)
+    ix, n = len(chat.turns) - 1, 0
+    await lists_changed()
+    while chat.busy and CHATS.get(chat.id) is chat:
+        n += 1
+        if n % 8 == 0:
+            for r in turn["rows"]:
+                if r.get("s") == "run":
+                    r["s"] = "ok"
+            turn["rows"] += [step(len(turn["rows"]), "run"), {"t": "text", "x": f"After {n}:"}]
+        else:
+            turn["rows"][-1]["x"] += f" word{n}"
+        await to_watchers(chat.id, chat.ui(frm=ix))
+        await asyncio.sleep(0.25)
+    for r in turn["rows"]:
+        if r.get("s") == "run":
+            r["s"] = "ok"
+    turn.update({"d": True, "te": now_ms(), "ms": n * 250})
+    chat.done = True
+    await to_watchers(chat.id, chat.ui(frm=ix))
+    await lists_changed()
 
 
 async def ui_open(m):
