@@ -247,6 +247,10 @@ there is no address that could be opened elsewhere.
   browser you use on the computer is not touched and its logins are not used,
   so log in once in the tab. **Clear logins and history** is behind the three
   dots.
+- **Typing**: tap a text field of the page and type. What you type goes into
+  the page at once; the keys at the top select everything, paste, erase, go to
+  the next field or press Enter. A field the page chose by itself waits for a
+  tap on **Type**: an iPhone or iPad opens its keyboard for nothing else.
 - **Memory**: it starts with the first page you open, takes a few hundred MB,
   and closes 5 minutes after you leave the tab, or at once with **Close the
   browser**. Opened again, it is back where you were, still logged in.

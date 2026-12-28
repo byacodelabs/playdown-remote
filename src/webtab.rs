@@ -57,6 +57,8 @@ const SAY_AFTER: Duration = Duration::from_millis(60);
 /// Pages open at once: a page can open another (a login window), and "back"
 /// closes it again.
 const MOST_PAGES: usize = 6;
+/// Text fields of a page the phone is told of.
+const MOST_FIELDS: usize = 60;
 /// Largest message taken from a phone.
 pub const MOST_FROM_PHONE: usize = 256 * 1024;
 /// One message of Chrome: a picture, at most a few MB.
@@ -341,6 +343,8 @@ struct Page {
     /// The text field that has the focus: in which world it was said, and
     /// whether it is for a password.
     field: Option<(i64, bool)>,
+    /// Where text fields are in the picture, by the world that said it.
+    fields: Vec<(i64, Vec<Value>)>,
     /// A list the phone picks from, as `field`.
     list: Option<i64>,
     /// A question of the page (`alert`, `confirm`, …), as the phone gets it.
@@ -663,6 +667,7 @@ impl Keeper {
                 }
             }
             "key" => self.key(msg["key"].as_str().unwrap_or("")).await,
+            "all" => self.select_all().await,
             "back" => {
                 if let (Some(entry), _) = self.ways().await {
                     self.tell_page("Page.navigateToHistoryEntry", json!({ "entryId": entry })).await;
@@ -813,6 +818,20 @@ impl Keeper {
         self.tell_page("Input.dispatchKeyEvent", press).await;
     }
 
+    /// Everything in the field that has the focus: the shortcut of the
+    /// computer's keyboard, with its meaning said, as Chrome without a window
+    /// does not know it on a Mac.
+    async fn select_all(&mut self) {
+        let mut press = json!({
+            "type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65,
+            "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 }, "commands": ["selectAll"],
+        });
+        self.tell_page("Input.dispatchKeyEvent", press.clone()).await;
+        press["type"] = json!("keyUp");
+        press["commands"] = json!([]);
+        self.tell_page("Input.dispatchKeyEvent", press).await;
+    }
+
     /// Forget every login, cookie and visited page of this tab.
     async fn wipe(&mut self) {
         self.end().await;
@@ -877,6 +896,7 @@ impl Keeper {
             return;
         }
         self.say_field();
+        self.say_fields();
         if let Some(question) = self.pages.last().and_then(|p| p.question.clone()) {
             self.say(question);
         }
@@ -886,6 +906,12 @@ impl Keeper {
     fn say_field(&mut self) {
         let field = self.pages.last().and_then(|p| p.field);
         self.say(json!({ "ev": "field", "on": field.is_some(), "password": field.is_some_and(|f| f.1) }));
+    }
+
+    fn say_fields(&mut self) {
+        let Some(page) = self.pages.last() else { return };
+        let at: Vec<Value> = page.fields.iter().flat_map(|f| f.1.iter().cloned()).take(MOST_FIELDS).collect();
+        self.say(json!({ "ev": "fields", "at": at }));
     }
 
     // --- from Chrome ---
@@ -935,10 +961,31 @@ impl Keeper {
                 // Another document: its fields are not there any more.
                 page.blank &= params["frame"]["url"] == json!(BLANK);
                 page.list = None;
+                let fields = !std::mem::take(&mut page.fields).is_empty();
                 if page.field.take().is_some() && on_screen {
                     self.say_field();
                 }
+                if fields && on_screen {
+                    self.say_fields();
+                }
                 self.say_soon();
+            }
+            ("Runtime.executionContextDestroyed", Some(page)) => {
+                // A frame of the page is gone, and its fields with it.
+                let world = params["executionContextId"].as_i64().unwrap_or(0);
+                let fields = page.fields.len();
+                page.fields.retain(|f| f.0 != world);
+                let fewer = page.fields.len() != fields;
+                let focus = page.field.is_some_and(|f| f.0 == world);
+                if focus {
+                    page.field = None;
+                }
+                if focus && on_screen {
+                    self.say_field();
+                }
+                if fewer && on_screen {
+                    self.say_fields();
+                }
             }
             ("Page.javascriptDialogOpening", Some(page)) => {
                 let text: String = params["message"].as_str().unwrap_or("").chars().take(4000).collect();
@@ -998,6 +1045,12 @@ impl Keeper {
             if on_screen {
                 self.say_field();
             }
+        } else if let Value::Array(at) = told["fields"].take() {
+            page.fields.retain(|f| f.0 != world);
+            page.fields.push((world, at.into_iter().take(MOST_FIELDS).collect()));
+            if on_screen {
+                self.say_fields();
+            }
         } else if told["select"].is_array() && on_screen {
             page.list = Some(world);
             self.say(json!({ "ev": "list", "options": told["select"].take(), "at": told["at"] }));
@@ -1020,6 +1073,7 @@ impl Keeper {
             loading: true,
             zoom: 1.0,
             field: None,
+            fields: Vec::new(),
             list: None,
             question: None,
         });

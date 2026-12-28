@@ -113,23 +113,38 @@
     border-radius: 50%; background: #f85149;
   }
   /* ---- the Web tab: a browser that runs on the computer ---- */
-  #viewWeb { flex: 1; min-height: 0; display: none; flex-direction: column; }
-  #webBar { display: flex; align-items: center; flex-shrink: 0; padding: 6px 4px; border-bottom: 1px solid #30363d; }
-  #webBar button, #webType button {
+  #viewWeb { position: relative; flex: 1; min-height: 0; display: none; flex-direction: column; }
+  #webBar, #webKeys { display: flex; align-items: center; flex-shrink: 0; padding: 6px 4px; border-bottom: 1px solid #30363d; }
+  #webBar button, #webKeys button {
     flex-shrink: 0; width: 38px; height: 38px; padding: 9px; background: none; border: 0; border-radius: 9px;
     color: #e6edf3; cursor: pointer;
   }
-  #webBar button:active, #webType button:active { background: #21262d; }
+  #webBar button:active, #webKeys button:active { background: #21262d; }
   #webBar button:disabled { color: #484f58; }
-  #webBar svg, #webType svg { display: block; width: 20px; height: 20px; }
-  #webUrl, #webText {
+  #webBar svg, #webKeys svg { display: block; width: 20px; height: 20px; }
+  #webUrl {
     flex: 1; min-width: 0; height: 38px; margin: 0 4px; padding: 0 11px; border-radius: 10px;
     border: 1px solid #30363d; background: #161b22; color: #e6edf3; font: 16px -apple-system, sans-serif;
   }
-  #webUrl:focus, #webText:focus { outline: none; border-color: #58a6ff; }
-  /* At the top, never at the bottom: Safari 12 puts its keyboard over that. */
-  #webType { display: flex; align-items: center; flex-shrink: 0; padding: 6px 4px; background: #11233d; border-bottom: 1px solid #1c4f9c; }
-  #webText { background: #0d1117; border-color: #1c4f9c; }
+  #webUrl:focus { outline: none; border-color: #58a6ff; }
+  /* While typing into the page, in place of the address: at the top, never at
+     the bottom, where Safari 12 puts its keyboard over it. */
+  #webKeys { display: none; background: #11233d; border-color: #1c4f9c; }
+  #viewWeb.typing #webBar { display: none; }
+  #viewWeb.typing #webKeys { display: flex; }
+  #webKeys .say { width: auto; padding: 0 10px; font: 600 14px -apple-system, sans-serif; white-space: nowrap; }
+  #webDone { margin-right: auto; color: #79c0ff !important; }
+  /* Takes the phone's keyboard. Not seen: the page shows what is typed. */
+  #webText {
+    position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; outline: none;
+    opacity: 0; pointer-events: none; caret-color: transparent; font-size: 16px; /* smaller, iOS zooms in */
+  }
+  #webKb {
+    position: absolute; right: 12px; bottom: 14px; padding: 0 16px 0 12px; height: 46px; border-radius: 23px;
+    display: flex; align-items: center; border: 1px solid #1c4f9c; background: #11233d; color: #e6edf3; cursor: pointer;
+    font: 600 14.5px -apple-system, sans-serif; box-shadow: 0 6px 18px rgba(0, 0, 0, .55);
+  }
+  #webKb svg { width: 22px; height: 22px; margin-right: 8px; }
   #webLoad { position: relative; flex-shrink: 0; height: 2px; margin-top: -2px; overflow: hidden; }
   #webLoad.on::after {
     content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 35%; background: #58a6ff;
@@ -773,17 +788,21 @@
       <button id="webLoadBtn" aria-label="Load again"></button>
       <button id="webMore" aria-label="More"></button>
     </div>
-    <div id="webLoad"></div>
-    <div id="webType" class="hide">
-      <input id="webText" type="text" aria-label="Type into the page"
-             autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" />
+    <div id="webKeys">
+      <button id="webDone" class="say">Done</button>
+      <button id="webAll" class="say">Select all</button>
+      <button id="webPaste" class="say">Paste</button>
       <button id="webErase" aria-label="Backspace"></button>
       <button id="webNext" aria-label="Next field"></button>
       <button id="webEnter" aria-label="Enter"></button>
     </div>
+    <input id="webText" type="text" aria-label="Type into the page"
+           autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" />
+    <div id="webLoad"></div>
     <div id="webBox">
       <canvas id="webPic"></canvas>
       <div id="webInfo"></div>
+      <button id="webKb" class="hide"></button>
       <div id="webSay" class="hide"></div>
     </div>
   </div>
@@ -1625,35 +1644,43 @@
   function pasteToTerm() {
     hidePasteTip();
     if (VIEW_ONLY || !term) return;
-    const cb = navigator.clipboard;
-    if (!(cb && cb.readText && window.isSecureContext)) return openPaste();
-    cb.readText().then((t) => {
-      if (!t) return openPaste();
-      term.paste(t);
-      term.focus();
-    }, openPaste);
+    pasteText({
+      note: "Pasted text goes straight to the terminal, without Enter.",
+      put: (t) => term.paste(t), back: () => term.focus(), enter: () => sendData("\r"),
+    });
   }
-  function openPaste() {
+  // `to`: who takes the text (`put`), and with it the keyboard again (`back`);
+  // `enter` when it can be sent off at once.
+  function pasteText(to) {
+    const cb = navigator.clipboard;
+    if (!(cb && cb.readText && window.isSecureContext)) return openPaste(to);
+    cb.readText().then((t) => {
+      if (!t) return openPaste(to);
+      to.put(t);
+      to.back();
+    }, () => openPaste(to));
+  }
+  function openPaste(to) {
     const ta = el("textarea", { className: "field", rows: 3, placeholder: "Hold here, then tap Paste" });
-    const note = el("div", { className: "note", textContent: "Pasted text goes straight to the terminal, without Enter." });
+    const note = el("div", { className: "note", textContent: to.note });
     ta.addEventListener("paste", (e) => {
       const t = e.clipboardData && e.clipboardData.getData("text/plain");
       if (!t || ta.value) return; // added to typed text: the buttons send it
       e.preventDefault();
       closeSheet();
-      term.paste(t);
-      term.focus();
+      to.put(t);
+      to.back();
     });
     const done = (enter) => () => {
       const text = ta.value;
       closeSheet();
-      if (text) term.paste(text);
-      if (text && enter) setTimeout(() => sendData("\r"), 120);
-      else term.focus();
+      if (text) to.put(text);
+      if (text && enter) setTimeout(to.enter, 120);
+      else to.back();
     };
     const btns = el("div", { className: "btns" });
-    btns.appendChild(el("button", { textContent: "Insert", onclick: done(false) }));
-    btns.appendChild(el("button", { className: "primary", textContent: "Send", onclick: done(true) }));
+    btns.appendChild(el("button", { className: to.enter ? "" : "primary", textContent: "Insert", onclick: done(false) }));
+    if (to.enter) btns.appendChild(el("button", { className: "primary", textContent: "Send", onclick: done(true) }));
     openSheet("Paste", [ta, note, btns]);
     ta.focus();
   }
@@ -3860,7 +3887,8 @@
     w: 0, h: 0, sizing: 0,    // the size the computer draws it in
     n: 0, drawn: 0, seenAt: 0, shown: false,
     zoom: 1, aim: 0, aimTimer: 0,
-    field: null, away: 0, typed: "", keys: false, touched: 0,
+    field: null, away: 0, typed: "", pads: 0, keys: false, touched: 0,
+    fields: [], hope: 0,      // where the page has text fields, and the wait for one to take the focus
     taken: false, unanswered: null, sayTimer: 0,
   };
   let webNo = ""; // why this connection gets no Web tab: said by the computer
@@ -3910,6 +3938,7 @@
     }
     if (web.unanswered) { web.unanswered = null; closeSheet(); }
     web.keys = false;
+    web.fields = [];
     webField({ on: false }, true);
     webUnpinch();
   }
@@ -3948,10 +3977,12 @@
   function onWeb(ev) {
     if (ev.ev === "state") {
       web.st = ev;
-      if (!ev.open) { web.shown = false; web.keys = false; webField({ on: false }, true); }
+      if (!ev.open) { web.shown = false; web.keys = false; web.fields = []; webField({ on: false }, true); }
       drawWeb();
     } else if (ev.ev === "field") {
       webField(ev, false);
+    } else if (ev.ev === "fields") {
+      web.fields = ev.at;
     } else if (ev.ev === "zoom") {
       web.zoom = ev.at;
       if (web.aim && Math.abs(ev.at - web.aim) < web.aim * 0.05) web.aim = -1; // the next picture has it
@@ -3988,6 +4019,7 @@
     $("webLoadBtn").setAttribute("aria-label", busy ? "Stop" : "Load again");
     $("webMore").disabled = !web.up;
     $("webLoad").className = busy ? "on" : "";
+    drawWebKb();
     const box = $("webInfo");
     box.className = web.shown ? "hide" : "";
     if (web.shown) return;
@@ -4072,6 +4104,7 @@
   function initWebTouch() {
     const c = $("webPic");
     let one = false, two = null, moved = null, mouse = false, held = null, holding = 0;
+    let tap = null; // where the finger came down, until it travels or stays
     const place = (p) => {
       const r = $("webBox").getBoundingClientRect(), by = (web.w || r.width) / r.width;
       return { x: (p.clientX - r.left) * by, y: (p.clientY - r.top) * by };
@@ -4083,6 +4116,7 @@
     // A finger that comes down is told when it moves, stays or lifts. Told at
     // once, a tap whose end is late over a bad connection would be a long press.
     const down = (p) => {
+      tap = Object.assign({ at: Date.now() }, place(p));
       held = Object.assign({ op: "touch", t: "start", ts: performance.now() }, place(p));
       holding = setTimeout(land, 300);
     };
@@ -4091,7 +4125,15 @@
       if (held) webTell(Object.assign(held, { late: performance.now() - held.ts }));
       held = null;
     };
+    const tapped = () => {
+      if (tap && Date.now() - tap.at < 700) webTapped(tap);
+      tap = null;
+    };
     const move = (p) => { // once per screen refresh is enough
+      if (tap) {
+        const now = place(p);
+        if (Math.abs(now.x - tap.x) + Math.abs(now.y - tap.y) > 12) tap = null;
+      }
       const waits = !!moved;
       moved = { clientX: p.clientX, clientY: p.clientY };
       if (!waits) requestAnimationFrame(flush);
@@ -4110,7 +4152,7 @@
         one = true;
         down(e.touches[0]);
       } else if (e.touches.length === 2) {
-        moved = null;
+        moved = tap = null;
         if (one && !held) tell("cancel");
         clearTimeout(holding);
         one = false;
@@ -4143,6 +4185,7 @@
         one = false;
         flush();
         tell(e.type === "touchend" ? "end" : "cancel");
+        if (e.type === "touchend") tapped();
       }
     };
     c.addEventListener("touchend", up, { passive: false });
@@ -4157,7 +4200,7 @@
       down(e);
     });
     addEventListener("mousemove", (e) => { if (mouse) move(e); });
-    addEventListener("mouseup", (e) => { if (mouse) { mouse = false; flush(); tell("end"); } });
+    addEventListener("mouseup", (e) => { if (mouse) { mouse = false; flush(); tell("end"); tapped(); } });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
       const lines = e.deltaMode ? 16 : 1;
@@ -4166,58 +4209,96 @@
   }
 
   // --- typing ---
-  // The phone's keyboard needs a field of this page. What changes in it is
-  // sent on as backspaces and new text, so that corrections and other
-  // languages' keyboards work as they do anywhere.
+  // The phone's keyboard needs a field of this page. It is not seen: what
+  // changes in it is sent on at once, as backspaces and new text, so that
+  // corrections and other languages' keyboards work as they do anywhere, and
+  // the page shows it. In front of what is typed it holds characters without a
+  // width: with nothing to erase, a phone does not say that one tapped erase.
+  const WEB_PAD = "\u200b".repeat(12);
+  function webFresh() {
+    const inp = $("webText");
+    web.typed = "";
+    web.pads = WEB_PAD.length;
+    if (inp.value !== WEB_PAD) inp.value = WEB_PAD;
+    if (webTyping()) inp.setSelectionRange(WEB_PAD.length, WEB_PAD.length);
+  }
+  // iOS opens the keyboard only from a finger that lifts: call this from there.
+  function webKeyboard(password) {
+    const inp = $("webText"), type = password ? "password" : "text";
+    if (inp.type !== type) { inp.blur(); inp.type = type; } // it asks again which keyboard
+    inp.focus();
+    webFresh();
+  }
+  // A tap on the page. On one of its text fields the keyboard comes at once;
+  // the page follows with the focus, or it was no field after all.
+  function webTapped(p) {
+    const on = web.fields.filter((f) => p.x >= f[0] && p.x <= f[0] + f[2] && p.y >= f[1] && p.y <= f[1] + f[3])[0];
+    if (!on || !web.shown) return;
+    webKeyboard(on[4]);
+    clearTimeout(web.hope);
+    web.hope = setTimeout(() => { if (!web.field && !web.keys) $("webText").blur(); }, 2000);
+  }
+  // A field of the page has the focus, or none has.
   function webField(ev, now) {
     const inp = $("webText");
     clearTimeout(web.away);
     if (ev.on) {
+      clearTimeout(web.hope);
       web.field = ev;
+      const type = ev.password ? "password" : "text";
+      if (inp.type !== type) inp.type = type;
       webFresh();
-      inp.type = ev.password ? "password" : "text";
-      inp.placeholder = ev.password ? "Password" : "Type into the page";
-      showWebType();
-      // An iPhone opens its keyboard only for a tap on the field itself.
-      if (!IOS && Date.now() - web.touched < 2000) inp.focus();
+      // Not known before: an iPhone needs one more tap, on the button below.
+      if (!IOS && !webTyping() && Date.now() - web.touched < 2000) webKeyboard(ev.password);
+      drawWebKb();
       return;
     }
     const gone = () => {
       web.field = null;
-      webFresh();
       if (!web.keys) inp.blur();
-      showWebType();
+      drawWebKb();
     };
     // From one field to the next there is a moment without any.
     if (now) gone(); else web.away = setTimeout(gone, 250);
   }
-  function showWebType() {
-    const shown = !!web.field || web.keys;
-    if ($("webType").className === (shown ? "" : "hide")) return;
-    $("webType").className = shown ? "" : "hide";
-    webSizeSoon();
+  // The page waits for text and the keyboard is closed.
+  function drawWebKb() {
+    $("webKb").className = web.field && web.shown && !webTyping() ? "" : "hide";
   }
-  // What was typed so far is the page's now: a key like Enter, or another
-  // place in the page, starts over.
-  function webFresh() { web.typed = ""; $("webText").value = ""; }
+  // A key like Enter, or another place in the page, starts over.
   function webKey(key) {
     webTell({ op: "key", key: key });
     webFresh();
   }
-  function webChanged() {
-    const was = web.typed, now = $("webText").value;
+  function webChanged(e) {
+    const value = $("webText").value, now = value.replace(/\u200b/g, ""), was = web.typed;
     let i = 0;
     while (i < was.length && i < now.length && was[i] === now[i]) i++;
     if (i && /[\uD800-\uDBFF]/.test(was[i - 1])) i--; // never half a character
-    if (was === now) return;
+    const text = now.slice(i), pads = value.length - now.length;
+    let back = Array.from(was.slice(i)).length;
+    // Further back than what was typed here: one character of the page's, even
+    // if the phone took more of ours at once.
+    if (pads < web.pads && !text) back++;
     web.typed = now;
-    webTell({ op: "type", back: Array.from(was.slice(i)).length, text: now.slice(i) });
+    web.pads = pads;
+    if (back || text) webTell({ op: "type", back: back, text: text });
+    // Something to erase again, but not in the middle of a word being picked.
+    if (pads < WEB_PAD.length && !(e && e.isComposing)) webFresh();
   }
-  function webErase() {
-    const inp = $("webText");
-    if (!inp.value) return webKey("Backspace");
-    inp.value = Array.from(inp.value).slice(0, -1).join("");
-    webChanged();
+  function webPut(text) {
+    const MOST = 60000;
+    webTell({ op: "type", back: 0, text: text.slice(0, MOST) });
+    if (text.length > MOST) webSay("That was long: only the first " + MOST + " characters were pasted.");
+    webFresh();
+  }
+  function webAll() {
+    webTell({ op: "all" });
+    webFresh();
+  }
+  function webPaste() {
+    const password = $("webText").type === "password";
+    pasteText({ note: "Goes into the text field of the page.", put: webPut, back: () => webKeyboard(password) });
   }
 
   // --- questions of the page ---
@@ -4261,8 +4342,7 @@
       kids.push(el("div", { className: "lkrow" }, [el("div", { className: "lk", textContent: url }), copy]));
       add("Type with the keyboard", "For a page that takes keys without a text field.", () => {
         web.keys = true;
-        showWebType();
-        $("webText").focus();
+        webKeyboard(false);
       });
       add("Close the browser", "Frees its memory on the computer; you stay logged in. It also closes by itself 5 minutes after you leave this tab.", () => webTell({ op: "close" }));
     }
@@ -4277,6 +4357,8 @@
     act("webFwd", "fwd", () => webTell({ op: "forward" }));
     act("webLoadBtn", "", () => webTell({ op: web.st.loading ? "stop" : "reload" }));
     act("webMore", "more", webMenu);
+    act("webKb", "keys", () => webKeyboard(web.field && web.field.password));
+    $("webKb").appendChild(document.createTextNode("Type"));
     act("webSay", "", () => { $("webSay").className = "hide"; });
     const url = $("webUrl"), inp = $("webText");
     url.addEventListener("focus", () => setTimeout(() => { try { url.setSelectionRange(0, url.value.length); } catch (e) { /* not in focus any more */ } }, 0));
@@ -4289,26 +4371,42 @@
       webOpen(to);
     });
     inp.addEventListener("input", webChanged);
-    inp.addEventListener("keydown", (e) => {
-      const key = e.key;
-      if (key !== "Enter" && key !== "Tab" && key !== "Escape" && key !== "ArrowUp" && key !== "ArrowDown" && !(key === "Backspace" && !inp.value)) return;
-      if (e.isComposing) return; // it picks a word, not a line
+    inp.addEventListener("compositionend", () => webChanged());
+    inp.addEventListener("paste", (e) => { // with its lines, which this field would drop
+      const text = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (!text) return;
       e.preventDefault();
-      webKey(key);
+      webPut(text);
     });
-    // The tabs make room while the keyboard is open.
+    const KEYS = { Enter: 1, Tab: 1, Escape: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1 };
+    inp.addEventListener("keydown", (e) => {
+      if (e.isComposing) return; // it picks a word, not a line
+      const all = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a";
+      if (!all && !KEYS[e.key]) return;
+      e.preventDefault();
+      if (all) webAll(); else webKey(e.key);
+    });
+    // The tabs make room while the keyboard is open, and the address its keys.
     for (const kind of ["focus", "blur"]) {
       inp.addEventListener(kind, () => {
-        if (kind === "blur" && web.keys && !web.field) { web.keys = false; showWebType(); }
+        if (kind === "blur") web.keys = false;
+        $("viewWeb").className = webTyping() ? "typing" : "";
+        drawWebKb();
         renderTabs();
         if (!window.visualViewport) syncViewport();
         webSizeSoon();
       });
     }
-    for (const b of [["webErase", "erase", webErase], ["webNext", "next", () => webKey("Tab")], ["webEnter", "enter", () => webKey("Enter")]]) {
-      $(b[0]).innerHTML = icon(b[1]);
-      press($(b[0]), b[2]); // the keyboard stays open
+    // The keyboard stays open.
+    for (const b of [["webErase", "erase", () => webKey("Backspace")], ["webNext", "next", () => webKey("Tab")], ["webEnter", "enter", () => webKey("Enter")], ["webAll", "", webAll]]) {
+      if (b[1]) $(b[0]).innerHTML = icon(b[1]);
+      press($(b[0]), b[2]);
     }
+    $("webDone").addEventListener("click", () => inp.blur());
+    // A click, as for the terminal's: it may read the clipboard. The keyboard
+    // stays, as the button does not take the focus.
+    $("webPaste").addEventListener("mousedown", (e) => e.preventDefault());
+    $("webPaste").addEventListener("click", webPaste);
     initWebTouch();
   }
 
