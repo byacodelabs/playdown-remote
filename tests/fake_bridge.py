@@ -2338,6 +2338,8 @@ async def ui_fork(m):
 async def long_turn(chat, steps):
     """A turn like those of a long task: many finished steps, one that runs,
     and text that grows. Every so often a step ends and another starts."""
+    while chat.busy:  # a turn of `streamer` that is not done yet: its end would end this one
+        await asyncio.sleep(0.1)
     chat.busy, chat.done = True, False
     step = lambda i, s: {"t": "tool", "id": f"{chat.id}-s{i}", "n": "Bash", "v": "Ran", "d": f"step {i}", "s": s,
                          "cmd": f"make step-{i}", "out": (f"line {i} of what the tool printed\n" * 40)[:1000]}
