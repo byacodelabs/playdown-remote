@@ -3240,8 +3240,8 @@
   // Older turns, right before those that are here. What is on the screen stays
   // where it is: the browser does not see to that (Safari never does).
   function addBefore(turns) {
-    const end = turns.length ? turns[turns.length - 1].ix : -1;
-    if (end !== chat.offset - 1 || turns[0].ix !== chat.offset - turns.length) return;
+    if (!turns.length) return;
+    if (turns[turns.length - 1].ix !== chat.offset - 1 || turns[0].ix !== chat.offset - turns.length) return;
     const root = $("chatScroll");
     const tall = root.scrollHeight, top = root.scrollTop;
     chat.turns = turns.concat(chat.turns);
