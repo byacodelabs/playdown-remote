@@ -997,6 +997,17 @@
     if (tall >= 1024) return side ? 408 : 313; // iPad
     return side ? 206 : tall >= 736 ? 270 : 260; // iPhone: Plus, others
   }
+  // An iPhone that runs the page from the home screen can give a height that
+  // leaves out the status bar, though the page starts behind that bar. What is
+  // missing then is an empty strip at the bottom, just as high. With the
+  // keyboard up a lot more is missing: that stays as it is.
+  function fullHeight(height) {
+    if (navigator.standalone !== true) return height;
+    const side = Math.abs(window.orientation || 0) === 90;
+    const full = side ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
+    const bar = parseFloat(getComputedStyle(document.body).paddingTop) || 0;
+    return full > height && full - height <= bar + 1 ? full : height;
+  }
   let vvTimer;
   function syncViewport() {
     clearTimeout(vvTimer);
@@ -1011,7 +1022,7 @@
         // and push the bottom of the page under the keyboard.
         window.scrollTo(0, 0);
         document.body.style.top = Math.round(vv.offsetTop) + "px";
-        document.body.style.height = Math.round(vv.height) + "px";
+        document.body.style.height = Math.round(fullHeight(vv.height)) + "px";
       } else {
         document.body.style.height = termFocused() || webTyping() ? `calc(100% - ${keyboardHeight()}px)` : "";
       }
@@ -1023,6 +1034,7 @@
   if (window.visualViewport) {
     visualViewport.addEventListener("resize", syncViewport);
     visualViewport.addEventListener("scroll", syncViewport);
+    if (navigator.standalone === true) syncViewport(); // also before anything moves
   } else {
     // The terminal's own focus moves the page's bottom edge above the keyboard
     // and back. Other text boxes are left to iOS, which scrolls the page up to
