@@ -306,7 +306,7 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 
 /// Write the whole file through a private temporary file and a rename: a
 /// reader sees the old list or the new one, never half of one.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path.parent().unwrap_or(Path::new("."));
     if !dir.exists() {

@@ -3386,6 +3386,7 @@ mod tests {
             let extra = [("X-Forwarded-Proto", "https"), ("Origin", origin.as_str()), ("Cookie", cookie.as_str())];
             let (status, mut socket) = s.ws("/web", &extra).await;
             assert_eq!(status, 101);
+            assert_eq!(first_frame(&mut socket).await["ev"], "marks");
             say(&mut socket, json!({ "op": "size", "w": 390, "h": 700, "dpr": 3 })).await;
             assert_eq!(first_frame(&mut socket).await["open"], false);
             if name == "Removed" {
@@ -3403,6 +3404,7 @@ mod tests {
         let s = server().await;
         let path = format!("/web?token={TOKEN}");
         let (_, mut one) = s.ws(&path, &[]).await;
+        assert_eq!(first_frame(&mut one).await["list"], json!([]));
         say(&mut one, json!({ "op": "size", "w": 390, "h": 700, "dpr": 2 })).await;
         assert_eq!(first_frame(&mut one).await["open"], false);
         say(&mut one, json!({ "op": "open", "url": "file:///etc/hosts" })).await;
@@ -3411,11 +3413,18 @@ mod tests {
         let opening = first_frame(&mut one).await;
         assert_eq!((&opening["url"], &opening["loading"]), (&json!("http://localhost:1"), &json!(true)));
         assert!(first_frame(&mut one).await["text"].as_str().unwrap().contains("needs Google Chrome"));
-        assert_eq!(first_frame(&mut one).await["open"], false);
+        // The address stays, to try again once there is one.
+        let without = first_frame(&mut one).await;
+        assert_eq!((&without["url"], &without["asleep"]), (&json!("http://localhost:1"), &json!(true)));
+        say(&mut one, json!({ "op": "mark", "url": "localhost:1", "title": "Mine" })).await;
+        let marks = json!([{ "url": "http://localhost:1", "title": "Mine" }]);
+        assert_eq!(first_frame(&mut one).await["list"], marks);
 
+        // On another device: the same bookmarks and tabs.
         let (_, mut two) = s.ws(&path, &[]).await;
         assert_eq!(first_frame(&mut one).await["ev"], "taken");
         assert!(closes(&mut one).await);
+        assert_eq!(first_frame(&mut two).await["list"], marks);
         say(&mut two, json!({ "op": "ping" })).await;
         assert_eq!(first_frame(&mut two).await["ev"], "pong");
     }
