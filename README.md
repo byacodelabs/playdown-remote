@@ -234,7 +234,8 @@ page on `localhost`. A phone's browser cannot go through another computer's
 network, so the page is opened **by a browser on the computer**, without a
 window. The phone shows pictures of it and sends your touches and typing back:
 tap, scroll, zoom with two fingers, type, go back. Type an address in the tab,
-or tap **Web tab** next to a link of a terminal or a chat.
+or tap **Web tab** next to a link of a terminal or a chat: it gets a tab of its
+own, or the one that has it open already.
 
 Only this tab reaches those sites. The same link in any other tab of the phone
 stays closed: the page goes to the phone over the connection of the tab, and
@@ -247,9 +248,23 @@ there is no address that could be opened elsewhere.
   browser you use on the computer is not touched and its logins are not used,
   so log in once in the tab. **Clear logins and history** is behind the three
   dots.
-- **Memory**: it starts with the first page you open, takes a few hundred MB,
-  and closes 5 minutes after you leave the tab, or at once with **Close the
-  browser**. Opened again, it is back where you were, still logged in.
+- **Tabs**: behind the button with their number. A page that opens another one
+  gets a tab next to it, and going back in that one closes it.
+- **Bookmarks**: a new tab shows them as cards. Add the page you are on from
+  the three dots (or the star, on a wide screen), or any address with **Add**.
+  They are kept on the computer, in `~/.playdown/web-bookmarks.json`, so all
+  your devices have the same ones, and clearing the logins leaves them alone.
+- **Typing**: tap a text field of the page and type. What you type goes into
+  the page at once; the keys at the top select everything, paste, erase, go to
+  the next field or press Enter. A field the page chose by itself waits for a
+  tap on **Type**: an iPhone or iPad opens its keyboard for nothing else.
+- **Memory**: it runs on the computer, not on the phone, which only keeps the
+  picture on screen. It starts with the first page you open and takes from a
+  few hundred MB to about 1 GB. At most 6 pages are open at once: with more
+  tabs, the ones you did not look at for longest sleep, and are loaded again
+  when you go back to them (what was typed there and not sent is lost). All of
+  it closes 5 minutes after you leave the tab, or at once with **Close all
+  tabs**. Come back later and your tabs are there, still logged in.
 - **Who may use it**: only who may do everything, not a look-only device or
   `--view-only`; and only over HTTPS or Tailscale. On the plain `http://` Wi-Fi
   address it is refused, because passwords would travel unencrypted.

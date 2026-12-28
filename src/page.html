@@ -113,23 +113,47 @@
     border-radius: 50%; background: #f85149;
   }
   /* ---- the Web tab: a browser that runs on the computer ---- */
-  #viewWeb { flex: 1; min-height: 0; display: none; flex-direction: column; }
-  #webBar { display: flex; align-items: center; flex-shrink: 0; padding: 6px 4px; border-bottom: 1px solid #30363d; }
-  #webBar button, #webType button {
+  #viewWeb { position: relative; flex: 1; min-height: 0; display: none; flex-direction: column; }
+  #webBar, #webKeys { display: flex; align-items: center; flex-shrink: 0; padding: 6px 4px; border-bottom: 1px solid #30363d; }
+  #webBar button, #webKeys button {
     flex-shrink: 0; width: 38px; height: 38px; padding: 9px; background: none; border: 0; border-radius: 9px;
     color: #e6edf3; cursor: pointer;
   }
-  #webBar button:active, #webType button:active { background: #21262d; }
+  #webBar button:active, #webKeys button:active { background: #21262d; }
   #webBar button:disabled { color: #484f58; }
-  #webBar svg, #webType svg { display: block; width: 20px; height: 20px; }
-  #webUrl, #webText {
+  #webBar svg, #webKeys svg { display: block; width: 20px; height: 20px; }
+  #webUrl {
     flex: 1; min-width: 0; height: 38px; margin: 0 4px; padding: 0 11px; border-radius: 10px;
     border: 1px solid #30363d; background: #161b22; color: #e6edf3; font: 16px -apple-system, sans-serif;
   }
-  #webUrl:focus, #webText:focus { outline: none; border-color: #58a6ff; }
-  /* At the top, never at the bottom: Safari 12 puts its keyboard over that. */
-  #webType { display: flex; align-items: center; flex-shrink: 0; padding: 6px 4px; background: #11233d; border-bottom: 1px solid #1c4f9c; }
-  #webText { background: #0d1117; border-color: #1c4f9c; }
+  #webUrl:focus { outline: none; border-color: #58a6ff; }
+  #webTabs b {
+    display: block; height: 20px; margin: 0 -1px; border: 2px solid currentColor; border-radius: 5px;
+    font-size: 11.5px; line-height: 16px; text-align: center;
+  }
+  #webStar.on { color: #e3b341; }
+  #webStar.on path { fill: currentColor; }
+  /* Where there is room, what is behind the dots elsewhere. */
+  #webStar, #webNew { display: none; }
+  @media (min-width: 700px) { #webStar, #webNew { display: block; } }
+  /* While typing into the page, in place of the address: at the top, never at
+     the bottom, where Safari 12 puts its keyboard over it. */
+  #webKeys { display: none; background: #11233d; border-color: #1c4f9c; }
+  #viewWeb.typing #webBar { display: none; }
+  #viewWeb.typing #webKeys { display: flex; }
+  #webKeys .say { width: auto; padding: 0 10px; font: 600 14px -apple-system, sans-serif; white-space: nowrap; }
+  #webDone { margin-right: auto; color: #79c0ff !important; }
+  /* Takes the phone's keyboard. Not seen: the page shows what is typed. */
+  #webText {
+    position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; outline: none;
+    opacity: 0; pointer-events: none; caret-color: transparent; font-size: 16px; /* smaller, iOS zooms in */
+  }
+  #webKb {
+    position: absolute; right: 12px; bottom: 14px; padding: 0 16px 0 12px; height: 46px; border-radius: 23px;
+    display: flex; align-items: center; border: 1px solid #1c4f9c; background: #11233d; color: #e6edf3; cursor: pointer;
+    font: 600 14.5px -apple-system, sans-serif; box-shadow: 0 6px 18px rgba(0, 0, 0, .55);
+  }
+  #webKb svg { width: 22px; height: 22px; margin-right: 8px; }
   #webLoad { position: relative; flex-shrink: 0; height: 2px; margin-top: -2px; overflow: hidden; }
   #webLoad.on::after {
     content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 35%; background: #58a6ff;
@@ -148,6 +172,29 @@
   #webInfo p { margin-bottom: 12px; }
   #webInfo .wide { margin-top: 18px; }
   #webInfo .wide.primary { background: #238636; border-color: #2ea043; color: #fff; }
+  /* A new tab: the bookmarks as cards, large enough for a finger. */
+  #webInfo.start { padding: 18px 16px 28px; }
+  #webInfo.start > * { max-width: 900px; }
+  .markhead { display: flex; align-items: center; margin-bottom: 12px; text-align: left; }
+  #webInfo .markhead b { flex: 1; margin: 0; }
+  .markhead button { padding: 9px 12px; margin: -9px -12px -9px 0; border: 0; background: none; color: #58a6ff; font: 15px -apple-system, sans-serif; }
+  .marks { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); grid-gap: 10px; margin-bottom: 20px; }
+  .marks button {
+    position: relative; min-width: 0; min-height: 104px; padding: 13px; border-radius: 13px; border: 1px solid #30363d;
+    background: #161b22; color: #e6edf3; text-align: left; font: 14.5px -apple-system, sans-serif; cursor: pointer;
+  }
+  .marks button:active { background: #21262d; }
+  .marks i {
+    display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; margin-bottom: 10px;
+    border-radius: 9px; color: #fff; font: 700 17px -apple-system, sans-serif;
+  }
+  .marks i svg { width: 18px; height: 18px; }
+  .marks span, .marks small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .marks span { font-weight: 600; line-height: 1.3; }
+  .marks small { margin-top: 2px; color: #8d96a0; font-size: 12.5px; line-height: 1.3; }
+  .marks.edit button { border-color: #1c4f9c; border-style: dashed; }
+  .marks .more { border-style: dashed; color: #8d96a0; }
+  .marks .more i { background: #21262d; color: #e6edf3; }
   #webSay {
     position: absolute; left: 12px; right: 12px; bottom: 12px; padding: 11px 14px; border-radius: 10px; cursor: pointer;
     background: #21262d; border: 1px solid #484f58; color: #e6edf3; font-size: 13.5px; line-height: 1.4;
@@ -159,6 +206,14 @@
   }
   .pick.on { border-color: #58a6ff; }
   .pick:disabled { color: #6e7681; }
+  .wtab { display: flex; margin-bottom: 7px; border-radius: 10px; border: 1px solid #30363d; background: #21262d; }
+  .wtab.on { border-color: #58a6ff; }
+  .wtab button { border: 0; background: none; color: #e6edf3; font: 15px -apple-system, sans-serif; text-align: left; }
+  .wtab .go { flex: 1; min-width: 0; padding: 11px 0 11px 13px; }
+  .wtab .go span, .wtab .go small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .wtab .go small { margin-top: 3px; color: #8d96a0; font-size: 12.5px; }
+  .wtab .x { width: 50px; padding: 0 15px; color: #8d96a0; }
+  .wtab .x svg { display: block; width: 20px; height: 20px; }
   .pick small { display: block; margin-top: 4px; color: #8d96a0; font-size: 12.5px; line-height: 1.4; }
   .crumb { display: flex; align-items: center; margin: 0 2px 10px; color: #8d96a0; font-size: 12.5px; }
   .crumb span { flex: 1; min-width: 0; word-break: break-all; }
@@ -771,19 +826,26 @@
       <input id="webUrl" type="text" inputmode="url" enterkeyhint="go" placeholder="Address, or localhost:3000" aria-label="Address"
              autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" />
       <button id="webLoadBtn" aria-label="Load again"></button>
+      <button id="webStar" aria-label="Bookmark"></button>
+      <button id="webNew" aria-label="New tab"></button>
+      <button id="webTabs" aria-label="Tabs"><b>1</b></button>
       <button id="webMore" aria-label="More"></button>
     </div>
-    <div id="webLoad"></div>
-    <div id="webType" class="hide">
-      <input id="webText" type="text" aria-label="Type into the page"
-             autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" />
+    <div id="webKeys">
+      <button id="webDone" class="say">Done</button>
+      <button id="webAll" class="say">Select all</button>
+      <button id="webPaste" class="say">Paste</button>
       <button id="webErase" aria-label="Backspace"></button>
       <button id="webNext" aria-label="Next field"></button>
       <button id="webEnter" aria-label="Enter"></button>
     </div>
+    <input id="webText" type="text" aria-label="Type into the page"
+           autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" />
+    <div id="webLoad"></div>
     <div id="webBox">
       <canvas id="webPic"></canvas>
       <div id="webInfo"></div>
+      <button id="webKb" class="hide"></button>
       <div id="webSay" class="hide"></div>
     </div>
   </div>
@@ -1456,6 +1518,8 @@
     stop: '<path d="M6 6l12 12M18 6L6 18"/>',
     more: '<path d="M5 12h.01M12 12h.01M19 12h.01"/>',
     erase: '<path d="M21 5H9l-7 7 7 7h12zM12 9l6 6M18 9l-6 6"/>',
+    star: '<path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/>',
+    pencil: '<path d="M4 20l1-4.5L16.5 4a2 2 0 0 1 3 0l.5.5a2 2 0 0 1 0 3L8.5 19z"/>',
     next: '<path d="M4 7l5 5-5 5M11 12h9M20 6v12"/>',
     enter: '<path d="M20 5v6a3 3 0 0 1-3 3H5M9 10l-4 4 4 4"/>',
     sliders: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
@@ -1625,35 +1689,43 @@
   function pasteToTerm() {
     hidePasteTip();
     if (VIEW_ONLY || !term) return;
-    const cb = navigator.clipboard;
-    if (!(cb && cb.readText && window.isSecureContext)) return openPaste();
-    cb.readText().then((t) => {
-      if (!t) return openPaste();
-      term.paste(t);
-      term.focus();
-    }, openPaste);
+    pasteText({
+      note: "Pasted text goes straight to the terminal, without Enter.",
+      put: (t) => term.paste(t), back: () => term.focus(), enter: () => sendData("\r"),
+    });
   }
-  function openPaste() {
+  // `to`: who takes the text (`put`), and with it the keyboard again (`back`);
+  // `enter` when it can be sent off at once.
+  function pasteText(to) {
+    const cb = navigator.clipboard;
+    if (!(cb && cb.readText && window.isSecureContext)) return openPaste(to);
+    cb.readText().then((t) => {
+      if (!t) return openPaste(to);
+      to.put(t);
+      to.back();
+    }, () => openPaste(to));
+  }
+  function openPaste(to) {
     const ta = el("textarea", { className: "field", rows: 3, placeholder: "Hold here, then tap Paste" });
-    const note = el("div", { className: "note", textContent: "Pasted text goes straight to the terminal, without Enter." });
+    const note = el("div", { className: "note", textContent: to.note });
     ta.addEventListener("paste", (e) => {
       const t = e.clipboardData && e.clipboardData.getData("text/plain");
       if (!t || ta.value) return; // added to typed text: the buttons send it
       e.preventDefault();
       closeSheet();
-      term.paste(t);
-      term.focus();
+      to.put(t);
+      to.back();
     });
     const done = (enter) => () => {
       const text = ta.value;
       closeSheet();
-      if (text) term.paste(text);
-      if (text && enter) setTimeout(() => sendData("\r"), 120);
-      else term.focus();
+      if (text) to.put(text);
+      if (text && enter) setTimeout(to.enter, 120);
+      else to.back();
     };
     const btns = el("div", { className: "btns" });
-    btns.appendChild(el("button", { textContent: "Insert", onclick: done(false) }));
-    btns.appendChild(el("button", { className: "primary", textContent: "Send", onclick: done(true) }));
+    btns.appendChild(el("button", { className: to.enter ? "" : "primary", textContent: "Insert", onclick: done(false) }));
+    if (to.enter) btns.appendChild(el("button", { className: "primary", textContent: "Send", onclick: done(true) }));
     openSheet("Paste", [ta, note, btns]);
     ta.focus();
   }
@@ -3855,12 +3927,15 @@
   // no address another tab could open.
   const web = {
     sock: null, up: false, heard: 0, timer: 0, again: 0,
-    want: "",                 // an address to open as soon as the connection is there
-    st: { open: false },      // the page, as the computer last said
+    want: null,               // what to open as soon as the connection is there
+    st: { open: false },      // the tab on screen and the others, as the computer last said
+    marks: null, editing: false, // the bookmarks, and whether a tap changes one
+    info: "",                 // what is said in place of a picture
     w: 0, h: 0, sizing: 0,    // the size the computer draws it in
     n: 0, drawn: 0, seenAt: 0, shown: false,
     zoom: 1, aim: 0, aimTimer: 0,
-    field: null, away: 0, typed: "", keys: false, touched: 0,
+    field: null, away: 0, typed: "", pads: 0, keys: false, touched: 0,
+    fields: [], hope: 0,      // where the page has text fields, and the wait for one to take the focus
     taken: false, unanswered: null, sayTimer: 0,
   };
   let webNo = ""; // why this connection gets no Web tab: said by the computer
@@ -3884,8 +3959,8 @@
           if (Date.now() - web.heard > 35000) return webGone(sock); // the computer fell asleep
           webTell({ op: "ping" });
         }, 10000);
-        if (web.want) webTell({ op: "open", url: web.want });
-        web.want = "";
+        if (web.want) webTell(web.want);
+        web.want = null;
         web.w = 0;
         webSize();
       };
@@ -3908,10 +3983,7 @@
       sock.onopen = sock.onclose = sock.onmessage = null;
       try { sock.close(); } catch (e) { /* already closed */ }
     }
-    if (web.unanswered) { web.unanswered = null; closeSheet(); }
-    web.keys = false;
-    webField({ on: false }, true);
-    webUnpinch();
+    webForget();
   }
   function webGone(sock) {
     if (web.sock !== sock) return;
@@ -3923,35 +3995,45 @@
   // Another view is shown, or the phone sleeps. The browser stays on the
   // computer for some minutes, so coming back finds the page as it was.
   function webLeave() {
-    web.taken = false;
+    web.taken = web.editing = false;
     webDrop();
     $("webUrl").blur();
     $("webSay").className = "hide";
   }
   document.addEventListener("visibilitychange", () => { if (document.hidden && web.sock) webDrop(); });
 
-  function webOpen(url) {
+  // `apart`: not in place of the page that is on screen.
+  function webOpen(url, apart) {
     url = url.trim();
     if (!url) return;
     web.taken = false;
-    if (web.up) webTell({ op: "open", url: url });
-    else { web.want = url; webEnter(); }
+    const open = { op: "open", url: url, apart: !!apart };
+    if (web.up) webTell(open);
+    else { web.want = open; webEnter(); }
   }
   // From a list of links, wherever that is.
   function openInWeb(url) {
     closeSheet();
     if (view === "term" || view === "chat") goBack();
     if (view !== "web") showTab("web");
-    webOpen(url);
+    webOpen(url, true);
   }
 
   function onWeb(ev) {
     if (ev.ev === "state") {
+      const other = ev.tab !== web.st.tab;
       web.st = ev;
-      if (!ev.open) { web.shown = false; web.keys = false; webField({ on: false }, true); }
+      if (other) web.editing = false;
+      if (other || !ev.open || ev.asleep) webForget();
+      drawWeb();
+      if ($("webTabList")) webTabList();
+    } else if (ev.ev === "marks") {
+      web.marks = ev.list;
       drawWeb();
     } else if (ev.ev === "field") {
       webField(ev, false);
+    } else if (ev.ev === "fields") {
+      web.fields = ev.at;
     } else if (ev.ev === "zoom") {
       web.zoom = ev.at;
       if (web.aim && Math.abs(ev.at - web.aim) < web.aim * 0.05) web.aim = -1; // the next picture has it
@@ -3966,6 +4048,18 @@
     } else if (ev.ev === "taken") {
       web.taken = true;
     }
+  }
+
+  // Another page is on screen, or none: what was known of the last one, and
+  // the pictures of it that are still being drawn, are not of this one.
+  function webForget() {
+    web.shown = false;
+    web.drawn = web.n;
+    web.keys = false;
+    web.fields = [];
+    if (web.unanswered) { web.unanswered = null; closeSheet(); }
+    webField({ on: false }, true);
+    webUnpinch();
   }
 
   function webSay(what) {
@@ -3986,12 +4080,22 @@
     const busy = open && st.loading;
     $("webLoadBtn").innerHTML = icon(busy ? "stop" : "reload");
     $("webLoadBtn").setAttribute("aria-label", busy ? "Stop" : "Load again");
-    $("webMore").disabled = !web.up;
+    for (const id of ["webMore", "webNew", "webTabs"]) $(id).disabled = !web.up;
+    $("webTabs").firstChild.textContent = (st.tabs || [0]).length;
+    $("webStar").disabled = !open || !web.marks;
+    $("webStar").className = webMarked(st.url) ? "on" : "";
     $("webLoad").className = busy ? "on" : "";
+    drawWebKb();
     const box = $("webInfo");
-    box.className = web.shown ? "hide" : "";
-    if (web.shown) return;
+    if (web.shown) { box.className = "hide"; web.info = ""; return; }
+    // The same again would only take a card away from under the finger.
+    const start = web.up && !st.open && !web.want;
+    const info = JSON.stringify([webNo, web.taken, web.up, !!web.want, st.open, st.asleep, st.tab, start && [web.marks, web.editing]]);
+    if (web.info === info) return;
+    web.info = info;
+    box.className = start ? "start" : "";
     box.innerHTML = "";
+    if (start) return drawWebStart(box);
     const globe = ce("div", "gl");
     globe.innerHTML = icon("globe");
     const say = (title, texts, button, act, main) => {
@@ -4010,14 +4114,84 @@
       say("Not for this device", ["This device may look only. The Web tab uses the computer's network and logins."]);
     } else if (web.taken) {
       say("In use on another device", ["The tab shows on one device at a time."], "Use it here", () => { web.taken = false; webEnter(); }, true);
-    } else if (!web.up || st.open || web.want) {
-      say("", [st.open || web.want ? "Opening the page on the computer…" : "Connecting…"]);
+    } else if (web.up && st.asleep) {
+      say("This page is not open right now", ["The browser on the computer closed it."], "Open it again", () => webTell({ op: "reload" }), true);
     } else {
-      say("Web pages, opened by your computer", [
-        "Type an address above. It opens in a browser on the computer, so a site that needs the computer's VPN works here, and so does localhost.",
-        "Only this tab reaches those sites. In any other tab of this phone they stay closed.",
-        "Logins stay on the computer, apart from the browser you use there: log in here once.",
-      ], "Clear logins and history", webWipe);
+      say("", [st.open || web.want ? "Opening the page on the computer…" : "Connecting…"]);
+    }
+  }
+
+  // --- a new tab, and the bookmarks ---
+  // They are kept on the computer, so every device has the same ones.
+  const webHost = (url) => (/^\w+:\/\/([^/?#]*)/.exec(url) || [0, url])[1];
+  const webMarked = (url) => (web.marks || []).filter((m) => m.url === url)[0];
+  function drawWebStart(box) {
+    const marks = web.marks || [], cards = ce("div", "marks" + (web.editing ? " edit" : ""));
+    const COLORS = ["#1f6feb", "#238636", "#8957e5", "#bf4b8a", "#9e6a03", "#1b7c83", "#b62324"];
+    for (const m of marks) {
+      const host = webHost(m.url), ic = ce("i");
+      let sum = 0;
+      for (const c of host) sum = (sum * 31 + c.charCodeAt(0)) % 9973;
+      ic.style.background = COLORS[sum % COLORS.length];
+      if (web.editing) ic.innerHTML = icon("pencil");
+      else ic.textContent = (Array.from(m.title.replace(/^\W+/, ""))[0] || "·").toUpperCase();
+      cards.appendChild(el("button", { onclick: () => (web.editing ? webMarkSheet(m) : webOpen(m.url)) }, [ic, ce("span", "", m.title), ce("small", "", host)]));
+    }
+    const plus = ce("i");
+    plus.innerHTML = icon("plus");
+    cards.appendChild(el("button", { className: "more", onclick: () => webMarkSheet(null) }, [plus, ce("span", "", "Add")]));
+    const head = el("div", { className: "markhead" }, [ce("b", "", "Bookmarks")]);
+    if (marks.length) head.appendChild(el("button", { textContent: web.editing ? "Done" : "Edit", onclick: () => { web.editing = !web.editing; drawWeb(); } }));
+    box.appendChild(head);
+    box.appendChild(cards);
+    const texts = marks.length
+      ? ["Pages here are opened by your computer, so its VPN and localhost work. Only this tab reaches them."]
+      : ["Type an address above. It opens in a browser on the computer, so a site that needs the computer's VPN works here, and so does localhost. In any other tab of this phone those sites stay closed.",
+        "Logins stay on the computer, apart from the browser you use there: log in here once."];
+    for (const t of texts) box.appendChild(ce("p", "", t));
+  }
+  // `m`: the bookmark to change; without it a new one, filled in from `page`.
+  function webMarkSheet(m, page) {
+    const from = m || page || { title: "", url: "" };
+    const field = (label, value, more) => el("input", Object.assign({ className: "field", type: "text", value: value, placeholder: label, autocomplete: "off" }, more));
+    const name = field("Name", from.title), url = field("Address", from.url, { inputMode: "url", autocapitalize: "off", spellcheck: false });
+    url.setAttribute("autocorrect", "off");
+    url.style.marginTop = "8px";
+    const send = (what) => { closeSheet(); webTell(what); };
+    const buttons = [el("button", { className: "primary", textContent: "Save", onclick: () => {
+      if (url.value.trim()) send(Object.assign({ op: "mark", url: url.value.trim(), title: name.value }, m ? { was: m.url } : {}));
+      else url.focus();
+    } })];
+    if (m) buttons.unshift(el("button", { textContent: "Remove", onclick: () => send({ op: "unmark", url: m.url }) }));
+    openSheet(m ? "Bookmark" : "New bookmark", [name, url, el("div", { className: "btns" }, buttons)]);
+  }
+  // The page on screen: kept at once, with its own name. Kept already: change it.
+  function webStar() {
+    const st = web.st, m = webMarked(st.url);
+    if (m) return webMarkSheet(m);
+    webTell({ op: "mark", url: st.url, title: st.title });
+    webSay("Added to the bookmarks. They are shown in a new tab.");
+  }
+
+  // --- the tabs ---
+  function webTabsSheet() {
+    openSheet("Tabs", [
+      el("button", { className: "pick", onclick: () => { closeSheet(); webTell({ op: "tab_new" }); } }, ["+  New tab"]),
+      el("div", { id: "webTabList" }),
+    ]);
+    webTabList();
+    webTell({ op: "state" }); // a page can change its name without a word
+  }
+  function webTabList() {
+    const box = $("webTabList");
+    box.innerHTML = "";
+    for (const t of web.st.tabs || []) {
+      const x = el("button", { className: "x", onclick: () => webTell({ op: "tab_close", id: t.id }) });
+      x.innerHTML = icon("stop");
+      x.setAttribute("aria-label", "Close this tab");
+      const go = el("button", { className: "go", onclick: () => { closeSheet(); webTell({ op: "tab_show", id: t.id }); } },
+        [ce("span", "", t.title || webHost(t.url) || "New tab"), ce("small", "", t.url ? webHost(t.url) : "Bookmarks")]);
+      box.appendChild(el("div", { className: "wtab" + (t.id === web.st.tab ? " on" : "") }, [go, x]));
     }
   }
 
@@ -4072,6 +4246,7 @@
   function initWebTouch() {
     const c = $("webPic");
     let one = false, two = null, moved = null, mouse = false, held = null, holding = 0;
+    let tap = null; // where the finger came down, until it travels or stays
     const place = (p) => {
       const r = $("webBox").getBoundingClientRect(), by = (web.w || r.width) / r.width;
       return { x: (p.clientX - r.left) * by, y: (p.clientY - r.top) * by };
@@ -4083,6 +4258,7 @@
     // A finger that comes down is told when it moves, stays or lifts. Told at
     // once, a tap whose end is late over a bad connection would be a long press.
     const down = (p) => {
+      tap = Object.assign({ at: Date.now() }, place(p));
       held = Object.assign({ op: "touch", t: "start", ts: performance.now() }, place(p));
       holding = setTimeout(land, 300);
     };
@@ -4091,7 +4267,15 @@
       if (held) webTell(Object.assign(held, { late: performance.now() - held.ts }));
       held = null;
     };
+    const tapped = () => {
+      if (tap && Date.now() - tap.at < 700) webTapped(tap);
+      tap = null;
+    };
     const move = (p) => { // once per screen refresh is enough
+      if (tap) {
+        const now = place(p);
+        if (Math.abs(now.x - tap.x) + Math.abs(now.y - tap.y) > 12) tap = null;
+      }
       const waits = !!moved;
       moved = { clientX: p.clientX, clientY: p.clientY };
       if (!waits) requestAnimationFrame(flush);
@@ -4110,7 +4294,7 @@
         one = true;
         down(e.touches[0]);
       } else if (e.touches.length === 2) {
-        moved = null;
+        moved = tap = null;
         if (one && !held) tell("cancel");
         clearTimeout(holding);
         one = false;
@@ -4143,6 +4327,7 @@
         one = false;
         flush();
         tell(e.type === "touchend" ? "end" : "cancel");
+        if (e.type === "touchend") tapped();
       }
     };
     c.addEventListener("touchend", up, { passive: false });
@@ -4157,7 +4342,7 @@
       down(e);
     });
     addEventListener("mousemove", (e) => { if (mouse) move(e); });
-    addEventListener("mouseup", (e) => { if (mouse) { mouse = false; flush(); tell("end"); } });
+    addEventListener("mouseup", (e) => { if (mouse) { mouse = false; flush(); tell("end"); tapped(); } });
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
       const lines = e.deltaMode ? 16 : 1;
@@ -4166,58 +4351,96 @@
   }
 
   // --- typing ---
-  // The phone's keyboard needs a field of this page. What changes in it is
-  // sent on as backspaces and new text, so that corrections and other
-  // languages' keyboards work as they do anywhere.
+  // The phone's keyboard needs a field of this page. It is not seen: what
+  // changes in it is sent on at once, as backspaces and new text, so that
+  // corrections and other languages' keyboards work as they do anywhere, and
+  // the page shows it. In front of what is typed it holds characters without a
+  // width: with nothing to erase, a phone does not say that one tapped erase.
+  const WEB_PAD = "\u200b".repeat(12);
+  function webFresh() {
+    const inp = $("webText");
+    web.typed = "";
+    web.pads = WEB_PAD.length;
+    if (inp.value !== WEB_PAD) inp.value = WEB_PAD;
+    if (webTyping()) inp.setSelectionRange(WEB_PAD.length, WEB_PAD.length);
+  }
+  // iOS opens the keyboard only from a finger that lifts: call this from there.
+  function webKeyboard(password) {
+    const inp = $("webText"), type = password ? "password" : "text";
+    if (inp.type !== type) { inp.blur(); inp.type = type; } // it asks again which keyboard
+    inp.focus();
+    webFresh();
+  }
+  // A tap on the page. On one of its text fields the keyboard comes at once;
+  // the page follows with the focus, or it was no field after all.
+  function webTapped(p) {
+    const on = web.fields.filter((f) => p.x >= f[0] && p.x <= f[0] + f[2] && p.y >= f[1] && p.y <= f[1] + f[3])[0];
+    if (!on || !web.shown) return;
+    webKeyboard(on[4]);
+    clearTimeout(web.hope);
+    web.hope = setTimeout(() => { if (!web.field && !web.keys) $("webText").blur(); }, 2000);
+  }
+  // A field of the page has the focus, or none has.
   function webField(ev, now) {
     const inp = $("webText");
     clearTimeout(web.away);
     if (ev.on) {
+      clearTimeout(web.hope);
       web.field = ev;
+      const type = ev.password ? "password" : "text";
+      if (inp.type !== type) inp.type = type;
       webFresh();
-      inp.type = ev.password ? "password" : "text";
-      inp.placeholder = ev.password ? "Password" : "Type into the page";
-      showWebType();
-      // An iPhone opens its keyboard only for a tap on the field itself.
-      if (!IOS && Date.now() - web.touched < 2000) inp.focus();
+      // Not known before: an iPhone needs one more tap, on the button below.
+      if (!IOS && !webTyping() && Date.now() - web.touched < 2000) webKeyboard(ev.password);
+      drawWebKb();
       return;
     }
     const gone = () => {
       web.field = null;
-      webFresh();
       if (!web.keys) inp.blur();
-      showWebType();
+      drawWebKb();
     };
     // From one field to the next there is a moment without any.
     if (now) gone(); else web.away = setTimeout(gone, 250);
   }
-  function showWebType() {
-    const shown = !!web.field || web.keys;
-    if ($("webType").className === (shown ? "" : "hide")) return;
-    $("webType").className = shown ? "" : "hide";
-    webSizeSoon();
+  // The page waits for text and the keyboard is closed.
+  function drawWebKb() {
+    $("webKb").className = web.field && web.shown && !webTyping() ? "" : "hide";
   }
-  // What was typed so far is the page's now: a key like Enter, or another
-  // place in the page, starts over.
-  function webFresh() { web.typed = ""; $("webText").value = ""; }
+  // A key like Enter, or another place in the page, starts over.
   function webKey(key) {
     webTell({ op: "key", key: key });
     webFresh();
   }
-  function webChanged() {
-    const was = web.typed, now = $("webText").value;
+  function webChanged(e) {
+    const value = $("webText").value, now = value.replace(/\u200b/g, ""), was = web.typed;
     let i = 0;
     while (i < was.length && i < now.length && was[i] === now[i]) i++;
     if (i && /[\uD800-\uDBFF]/.test(was[i - 1])) i--; // never half a character
-    if (was === now) return;
+    const text = now.slice(i), pads = value.length - now.length;
+    let back = Array.from(was.slice(i)).length;
+    // Further back than what was typed here: one character of the page's, even
+    // if the phone took more of ours at once.
+    if (pads < web.pads && !text) back++;
     web.typed = now;
-    webTell({ op: "type", back: Array.from(was.slice(i)).length, text: now.slice(i) });
+    web.pads = pads;
+    if (back || text) webTell({ op: "type", back: back, text: text });
+    // Something to erase again, but not in the middle of a word being picked.
+    if (pads < WEB_PAD.length && !(e && e.isComposing)) webFresh();
   }
-  function webErase() {
-    const inp = $("webText");
-    if (!inp.value) return webKey("Backspace");
-    inp.value = Array.from(inp.value).slice(0, -1).join("");
-    webChanged();
+  function webPut(text) {
+    const MOST = 60000;
+    webTell({ op: "type", back: 0, text: text.slice(0, MOST) });
+    if (text.length > MOST) webSay("That was long: only the first " + MOST + " characters were pasted.");
+    webFresh();
+  }
+  function webAll() {
+    webTell({ op: "all" });
+    webFresh();
+  }
+  function webPaste() {
+    const password = $("webText").type === "password";
+    pasteText({ note: "Goes into the text field of the page.", put: webPut, back: () => webKeyboard(password) });
   }
 
   // --- questions of the page ---
@@ -4246,7 +4469,7 @@
   }
 
   function webWipe() {
-    if (!confirm("Clear the logins, cookies and history of this tab? The browser you use on the computer keeps its own.")) return;
+    if (!confirm("Close all tabs, and clear their logins, cookies and history? Bookmarks stay. The browser you use on the computer keeps its own.")) return;
     webTell({ op: "wipe" });
   }
   function webMenu() {
@@ -4259,14 +4482,17 @@
       const copy = el("button", { textContent: "Copy" });
       copy.onclick = () => copyText(url, copy);
       kids.push(el("div", { className: "lkrow" }, [el("div", { className: "lk", textContent: url }), copy]));
+      if (web.marks) {
+        if (webMarked(url)) add("Change the bookmark", "This page is one.", webStar);
+        else add("Add to the bookmarks", "Shown as a card in every new tab, on all your devices.", webStar);
+      }
       add("Type with the keyboard", "For a page that takes keys without a text field.", () => {
         web.keys = true;
-        showWebType();
-        $("webText").focus();
+        webKeyboard(false);
       });
-      add("Close the browser", "Frees its memory on the computer; you stay logged in. It also closes by itself 5 minutes after you leave this tab.", () => webTell({ op: "close" }));
+      add("Close all tabs", "Frees their memory on the computer; you stay logged in. 5 minutes after you leave this tab they are closed too, but come back when you do.", () => webTell({ op: "close" }));
     }
-    add("Clear logins and history", "Of this tab. The browser you use on the computer keeps its own.", webWipe);
+    add("Clear logins and history", "Closes all tabs. Bookmarks stay, and the browser you use on the computer keeps its own.", webWipe);
     openSheet(web.st.open ? "This page" : "Web", kids);
   }
 
@@ -4277,6 +4503,11 @@
     act("webFwd", "fwd", () => webTell({ op: "forward" }));
     act("webLoadBtn", "", () => webTell({ op: web.st.loading ? "stop" : "reload" }));
     act("webMore", "more", webMenu);
+    act("webStar", "star", webStar);
+    act("webNew", "plus", () => webTell({ op: "tab_new" }));
+    act("webTabs", "", webTabsSheet);
+    act("webKb", "keys", () => webKeyboard(web.field && web.field.password));
+    $("webKb").appendChild(document.createTextNode("Type"));
     act("webSay", "", () => { $("webSay").className = "hide"; });
     const url = $("webUrl"), inp = $("webText");
     url.addEventListener("focus", () => setTimeout(() => { try { url.setSelectionRange(0, url.value.length); } catch (e) { /* not in focus any more */ } }, 0));
@@ -4289,26 +4520,42 @@
       webOpen(to);
     });
     inp.addEventListener("input", webChanged);
-    inp.addEventListener("keydown", (e) => {
-      const key = e.key;
-      if (key !== "Enter" && key !== "Tab" && key !== "Escape" && key !== "ArrowUp" && key !== "ArrowDown" && !(key === "Backspace" && !inp.value)) return;
-      if (e.isComposing) return; // it picks a word, not a line
+    inp.addEventListener("compositionend", () => webChanged());
+    inp.addEventListener("paste", (e) => { // with its lines, which this field would drop
+      const text = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (!text) return;
       e.preventDefault();
-      webKey(key);
+      webPut(text);
     });
-    // The tabs make room while the keyboard is open.
+    const KEYS = { Enter: 1, Tab: 1, Escape: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1 };
+    inp.addEventListener("keydown", (e) => {
+      if (e.isComposing) return; // it picks a word, not a line
+      const all = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a";
+      if (!all && !KEYS[e.key]) return;
+      e.preventDefault();
+      if (all) webAll(); else webKey(e.key);
+    });
+    // The tabs make room while the keyboard is open, and the address its keys.
     for (const kind of ["focus", "blur"]) {
       inp.addEventListener(kind, () => {
-        if (kind === "blur" && web.keys && !web.field) { web.keys = false; showWebType(); }
+        if (kind === "blur") web.keys = false;
+        $("viewWeb").className = webTyping() ? "typing" : "";
+        drawWebKb();
         renderTabs();
         if (!window.visualViewport) syncViewport();
         webSizeSoon();
       });
     }
-    for (const b of [["webErase", "erase", webErase], ["webNext", "next", () => webKey("Tab")], ["webEnter", "enter", () => webKey("Enter")]]) {
-      $(b[0]).innerHTML = icon(b[1]);
-      press($(b[0]), b[2]); // the keyboard stays open
+    // The keyboard stays open.
+    for (const b of [["webErase", "erase", () => webKey("Backspace")], ["webNext", "next", () => webKey("Tab")], ["webEnter", "enter", () => webKey("Enter")], ["webAll", "", webAll]]) {
+      if (b[1]) $(b[0]).innerHTML = icon(b[1]);
+      press($(b[0]), b[2]);
     }
+    $("webDone").addEventListener("click", () => inp.blur());
+    // A click, as for the terminal's: it may read the clipboard. The keyboard
+    // stays, as the button does not take the focus.
+    $("webPaste").addEventListener("mousedown", (e) => e.preventDefault());
+    $("webPaste").addEventListener("click", webPaste);
     initWebTouch();
   }
 

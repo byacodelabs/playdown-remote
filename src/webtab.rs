@@ -22,6 +22,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use crate::webmarks::Marks;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -54,9 +55,14 @@ const END_WITHIN: Duration = Duration::from_secs(5);
 const SILENT: Duration = Duration::from_secs(45);
 /// Changes of address, title and progress come in bunches: said together.
 const SAY_AFTER: Duration = Duration::from_millis(60);
-/// Pages open at once: a page can open another (a login window), and "back"
-/// closes it again.
+/// Pages open at once. Every one holds memory of the computer, so with more
+/// tabs than this the ones not looked at for longest are put to sleep: only
+/// their address stays, and it is opened again when the tab is shown.
 const MOST_PAGES: usize = 6;
+/// Tabs, asleep or not. The oldest one goes when there are more.
+const MOST_TABS: usize = 30;
+/// Text fields of a page the phone is told of.
+const MOST_FIELDS: usize = 60;
 /// Largest message taken from a phone.
 pub const MOST_FROM_PHONE: usize = 256 * 1024;
 /// One message of Chrome: a picture, at most a few MB.
@@ -327,20 +333,37 @@ impl Size {
     }
 }
 
+/// As the phone lists it. One tab is on screen.
+struct Tab {
+    id: u64,
+    /// Where it is, also without a page. A new tab is nowhere yet.
+    url: String,
+    title: String,
+    /// The tab whose page opened this one: "back" at the beginning of this one
+    /// closes it and returns there.
+    from: Option<u64>,
+    /// The higher, the later it was on screen.
+    seen: u64,
+    /// Chrome's name for its page, from the moment it was asked for. None: a
+    /// new tab, or one that sleeps.
+    target: Option<String>,
+    /// That page, once it is there.
+    page: Option<Page>,
+}
+
 struct Page {
     /// Still the empty page it was made as: not worth a picture.
     blank: bool,
-    /// Chrome's name for the page, and for our connection to it.
-    target: String,
+    /// Chrome's name for our connection to the page.
     session: String,
-    url: String,
-    title: String,
     loading: bool,
     /// How far it is zoomed in, as of the last picture.
     zoom: f64,
     /// The text field that has the focus: in which world it was said, and
     /// whether it is for a password.
     field: Option<(i64, bool)>,
+    /// Where text fields are in the picture, by the world that said it.
+    fields: Vec<(i64, Vec<Value>)>,
     /// A list the phone picks from, as `field`.
     list: Option<i64>,
     /// A question of the page (`alert`, `confirm`, …), as the phone gets it.
@@ -389,17 +412,20 @@ struct Keeper {
     profile: PathBuf,
     named: Option<PathBuf>,
     chrome: Option<Chrome>,
-    /// The one on screen is the last.
-    pages: Vec<Page>,
+    /// Never empty: with nothing open there is a new tab.
+    tabs: Vec<Tab>,
+    /// The tab on screen.
+    shown: u64,
+    /// The last number given to a tab, or to a moment one was shown.
+    count: u64,
+    /// Pages asked for whose tab was closed before they came.
+    unwanted: Vec<String>,
+    marks: Marks,
     viewer: Option<Viewer>,
     size: Size,
     /// Cookies that end with the browser. Kept here, in memory only, so that
     /// closing Chrome to free memory does not log anyone out.
     cookies: Vec<Value>,
-    /// The page that was open when Chrome was closed to rest.
-    last: Option<String>,
-    /// Where the page that is being made goes first.
-    first: Option<String>,
     close_at: Option<Instant>,
     say_at: Option<Instant>,
 }
@@ -409,23 +435,11 @@ pub struct WebTab {
 }
 
 impl WebTab {
-    /// `named`: the browser to run instead of an installed one.
+    /// `named`: the browser to run instead of an installed one. The bookmarks
+    /// are kept next to the profile.
     pub fn new(profile: PathBuf, named: Option<PathBuf>) -> Self {
         let (to, orders) = mpsc::channel(256);
-        let keeper = Keeper {
-            profile,
-            named,
-            chrome: None,
-            pages: Vec::new(),
-            viewer: None,
-            size: Size { width: 390, height: 700, scale: 2.0 },
-            cookies: Vec::new(),
-            last: None,
-            first: None,
-            close_at: None,
-            say_at: None,
-        };
-        tokio::spawn(keeper.run(orders));
+        tokio::spawn(Keeper::new(profile, named).run(orders));
         WebTab { to }
     }
 
@@ -490,6 +504,26 @@ async fn at(time: Option<Instant>) {
 }
 
 impl Keeper {
+    fn new(profile: PathBuf, named: Option<PathBuf>) -> Keeper {
+        let mut keeper = Keeper {
+            marks: Marks::new(profile.with_file_name("web-bookmarks.json")),
+            profile,
+            named,
+            chrome: None,
+            tabs: Vec::new(),
+            shown: 0,
+            count: 0,
+            unwanted: Vec::new(),
+            viewer: None,
+            size: Size { width: 390, height: 700, scale: 2.0 },
+            cookies: Vec::new(),
+            close_at: None,
+            say_at: None,
+        };
+        keeper.shown = keeper.add_tab(None);
+        keeper
+    }
+
     async fn run(mut self, mut orders: mpsc::Receiver<Order>) {
         loop {
             tokio::select! {
@@ -503,15 +537,12 @@ impl Keeper {
                     Some(event) => self.happened(event).await,
                     None => {
                         self.end().await;
-                        self.trouble("The browser on your computer closed by itself. Open the page again.");
+                        self.trouble("The browser on your computer closed by itself.");
                         self.say_state().await;
                     }
                 },
                 _ = at(self.say_at) => self.say_state().await,
-                _ = at(self.close_at) => {
-                    self.last = self.pages.last().map(|p| p.url.clone());
-                    self.end().await;
-                }
+                _ = at(self.close_at) => self.end().await,
             }
         }
         self.end().await;
@@ -524,6 +555,7 @@ impl Keeper {
         }
         self.close_at = None;
         self.viewer = Some(Viewer { id, out, sized: false, unseen: VecDeque::new(), next: None, delay: Duration::ZERO, coarse: false, zoom: 0.0, clock: 0.0 });
+        self.say_marks(self.marks.list());
     }
 
     async fn left(&mut self) {
@@ -533,16 +565,166 @@ impl Keeper {
         self.close_at = self.chrome.is_some().then(|| Instant::now() + KEEP);
     }
 
-    /// Close Chrome and wait until it is gone. The logins stay.
+    /// Close Chrome and wait until it is gone. The logins stay, and so do the
+    /// tabs, all of them asleep.
     async fn end(&mut self) {
-        self.pages.clear();
-        self.first = None;
+        for tab in &mut self.tabs {
+            tab.page = None;
+            tab.target = None;
+        }
+        self.unwanted.clear();
         self.close_at = None;
         if let Some(mut chrome) = self.chrome.take() {
             if let Some(all) = chrome.ask_within(ANSWER_WITHIN, "Storage.getCookies", json!({})).await {
                 self.cookies = all["cookies"].as_array().into_iter().flatten().filter_map(kept_cookie).collect();
             }
             chrome.end().await;
+        }
+    }
+
+    // --- tabs ---
+
+    fn next(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
+    /// The one on screen.
+    fn tab(&mut self) -> Option<&mut Tab> {
+        let id = self.shown;
+        self.tab_of(id)
+    }
+
+    fn tab_of(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The page on screen.
+    fn page(&mut self) -> Option<&mut Page> {
+        self.tab()?.page.as_mut()
+    }
+
+    /// A new tab, next to the one it was opened from, or last.
+    fn add_tab(&mut self, from: Option<u64>) -> u64 {
+        let id = self.next();
+        let beside = from.and_then(|from| self.tabs.iter().position(|t| t.id == from));
+        let tab = Tab { id, url: String::new(), title: String::new(), from, seen: id, target: None, page: None };
+        self.tabs.insert(beside.map_or(self.tabs.len(), |i| i + 1), tab);
+        id
+    }
+
+    /// Put a tab on screen.
+    async fn show(&mut self, id: u64) {
+        if self.tab_of(id).is_none() {
+            return;
+        }
+        if self.shown != id {
+            // Out of sight it is told so, and stops what it only does to be seen.
+            self.tell_page("Page.stopScreencast", json!({})).await;
+            self.tell_page("Emulation.setFocusEmulationEnabled", json!({ "enabled": false })).await;
+            self.shown = id;
+            self.tell_page("Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await;
+        }
+        let now = self.next();
+        if let Some(tab) = self.tab() {
+            tab.seen = now;
+        }
+        self.bring().await;
+    }
+
+    /// What the phone needs of the tab on screen: its page as it is, or opened
+    /// again when it slept.
+    async fn bring(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        match (tab.page.is_some(), tab.target.is_some() || tab.url.is_empty()) {
+            (true, _) => self.show_page(true).await,
+            (false, true) => self.say_state().await, // on its way, or a new tab
+            (false, false) => self.wake().await,
+        }
+    }
+
+    /// Open the page of the tab on screen: a new address, or one that slept.
+    async fn wake(&mut self) {
+        // Said before Chrome is up: it takes a moment.
+        self.say_tab(false, false, true);
+        if self.chrome.is_none() {
+            let started = match browser(self.named.as_deref()) {
+                Some(browser) => Chrome::start(&browser, &self.profile).await,
+                None => Err(NO_BROWSER.to_string()),
+            };
+            match started {
+                Ok(mut chrome) => {
+                    if !self.cookies.is_empty() {
+                        chrome.tell(None, "Storage.setCookies", json!({ "cookies": self.cookies })).await;
+                    }
+                    self.chrome = Some(chrome);
+                }
+                Err(why) => {
+                    self.trouble(&why);
+                    return self.say_state().await;
+                }
+            }
+        }
+        // Made ready first, then sent to the address (`page_opened`).
+        let Some(chrome) = self.chrome.as_mut() else { return };
+        let made = chrome.ask_within(ANSWER_WITHIN, "Target.createTarget", json!({ "url": BLANK })).await;
+        let target = made.and_then(|made| made["targetId"].as_str().map(String::from));
+        let came = target.is_some();
+        if let Some(tab) = self.tab() {
+            tab.target = target;
+        }
+        if !came {
+            self.trouble("The browser on your computer does not answer.");
+            self.say_state().await;
+        }
+        self.trim().await;
+    }
+
+    /// Close the page of a tab. The tab and its address stay.
+    async fn sleep(&mut self, id: u64) {
+        let Some(tab) = self.tab_of(id) else { return };
+        let there = tab.page.take().is_some();
+        let Some(target) = tab.target.take() else { return };
+        if there {
+            self.tell_chrome("Target.closeTarget", json!({ "targetId": target })).await;
+        } else {
+            self.unwanted.push(target);
+        }
+    }
+
+    async fn close_tab(&mut self, id: u64) {
+        self.sleep(id).await;
+        self.tabs.retain(|t| t.id != id);
+        if self.tabs.is_empty() {
+            self.add_tab(None);
+        }
+        if id == self.shown {
+            // Where one was before: for a page that another one opened, there.
+            let before = self.tabs.iter().max_by_key(|t| t.seen).map_or(0, |t| t.id);
+            self.show(before).await;
+        } else {
+            self.say_soon();
+        }
+        if self.tabs.iter().all(|t| t.target.is_none()) {
+            self.end().await; // no page is left that needs it
+        }
+    }
+
+    /// Memory is for the tabs in use.
+    async fn trim(&mut self) {
+        loop {
+            let many = self.tabs.len() > MOST_TABS;
+            if !many && self.tabs.iter().filter(|t| t.target.is_some()).count() <= MOST_PAGES {
+                return;
+            }
+            let shown = self.shown;
+            let idle = self.tabs.iter().filter(|t| t.id != shown && (many || t.target.is_some()));
+            let Some(id) = idle.min_by_key(|t| t.seen).map(|t| t.id) else { return };
+            self.sleep(id).await;
+            if many {
+                self.tabs.retain(|t| t.id != id);
+            }
+            self.say_soon();
         }
     }
 
@@ -573,33 +755,53 @@ impl Keeper {
         }
     }
 
-    /// Where the page on screen is, and where it can go.
+    fn say_marks(&mut self, marks: Result<Vec<crate::webmarks::Mark>, String>) {
+        match marks {
+            Ok(list) => {
+                let list: Vec<Value> = list.iter().map(|m| json!({ "url": m.url, "title": m.title })).collect();
+                self.say(json!({ "ev": "marks", "list": list }));
+            }
+            Err(why) => self.trouble(&why),
+        }
+    }
+
+    /// Where the tab on screen is, where it can go, and which others there are.
     async fn say_state(&mut self) {
         self.say_at = None;
-        if self.pages.is_empty() {
-            return self.say(json!({ "ev": "state", "open": false }));
-        }
         let (back, forward) = self.ways().await;
-        let several = self.pages.len() > 1;
-        let Some(page) = self.pages.last() else { return };
-        self.say(json!({
-            "ev": "state", "open": true, "url": page.url, "title": page.title, "loading": page.loading,
-            "back": back.is_some() || several, "forward": forward.is_some(),
-        }));
+        let from = self.tab().and_then(|t| t.from);
+        let opened = self.tabs.iter().any(|t| Some(t.id) == from);
+        let loading = self.tab().is_some_and(|t| t.page.as_ref().map_or(t.target.is_some(), |p| p.loading));
+        self.say_tab(back.is_some() || opened, forward.is_some(), loading);
+    }
+
+    fn say_tab(&mut self, back: bool, forward: bool, loading: bool) {
+        let short = |s: &str, most: usize| s.chars().take(most).collect::<String>();
+        let tabs: Vec<Value> = self.tabs.iter().map(|t| json!({ "id": t.id, "url": short(&t.url, 300), "title": short(&t.title, 200) })).collect();
+        let Some(tab) = self.tab() else { return };
+        let open = tab.target.is_some() || !tab.url.is_empty();
+        let state = json!({
+            "ev": "state", "open": open, "url": tab.url, "title": short(&tab.title, 200), "loading": loading,
+            // It has an address and no page: closed to save memory, or Chrome ended.
+            "asleep": open && !loading && tab.target.is_none(),
+            "back": back, "forward": forward, "tab": tab.id, "tabs": tabs,
+        });
+        self.say(state);
     }
 
     /// The page's own history: the entries before and after this one. Its
     /// address and title are read here too: Chrome does not say every title.
     async fn ways(&mut self) -> (Option<i64>, Option<i64>) {
-        let (Some(chrome), Some(page)) = (self.chrome.as_mut(), self.pages.last_mut()) else { return (None, None) };
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == self.shown) else { return (None, None) };
+        let (Some(chrome), Some(page)) = (self.chrome.as_mut(), tab.page.as_ref()) else { return (None, None) };
         // Answered by Chrome itself, also while the page is busy.
         let asked = chrome.ask_page(ANSWER_WITHIN, Some(&page.session), "Page.getNavigationHistory", json!({})).await;
         let Some(history) = asked else { return (None, None) };
         let at = history["currentIndex"].as_u64().unwrap_or(0) as usize;
         let now = &history["entries"][at];
         if let Some(url) = now["url"].as_str().filter(|url| !url.is_empty() && *url != BLANK) {
-            page.url = url.to_string();
-            page.title = now["title"].as_str().unwrap_or("").chars().take(200).collect();
+            tab.url = url.to_string();
+            tab.title = now["title"].as_str().unwrap_or("").to_string();
         }
         let entry = |i: Option<usize>| {
             let entry = &history["entries"][i?];
@@ -620,20 +822,37 @@ impl Keeper {
                     return;
                 }
                 self.size = size;
-                if first && self.pages.is_empty() {
-                    if self.first.is_some() {
-                        return; // a page was asked for already, and is on its way
-                    }
-                    match self.last.take() {
-                        // Closed to rest: back to where it was.
-                        Some(url) => self.open(&url).await,
-                        None => self.say_state().await,
-                    }
+                if first {
+                    self.bring().await;
                 } else {
-                    self.show_page(first).await;
+                    self.show_page(false).await;
                 }
             }
-            "open" => self.open(msg["url"].as_str().unwrap_or("")).await,
+            "open" => self.open(msg["url"].as_str().unwrap_or(""), msg["apart"] == json!(true)).await,
+            "state" => self.say_state().await, // its list of tabs is opened
+            "tab_new" => {
+                // One new tab is enough.
+                let empty = self.tabs.iter().find(|t| t.url.is_empty() && t.target.is_none()).map(|t| t.id);
+                let id = empty.unwrap_or_else(|| self.add_tab(None));
+                self.show(id).await;
+                self.trim().await;
+            }
+            "tab_show" => self.show(msg["id"].as_u64().unwrap_or(0)).await,
+            "tab_close" => {
+                let id = msg["id"].as_u64().unwrap_or(0);
+                if self.tab_of(id).is_some() {
+                    self.close_tab(id).await;
+                }
+            }
+            "mark" => {
+                let given = |key: &str| msg[key].as_str().unwrap_or("");
+                let put = self.marks.put(msg["was"].as_str(), given("url"), given("title"));
+                self.say_marks(put);
+            }
+            "unmark" => {
+                let left = self.marks.remove(msg["url"].as_str().unwrap_or(""));
+                self.say_marks(left);
+            }
             "seen" => {
                 let Some(v) = self.viewer.as_mut() else { return };
                 let Some(sent) = v.unseen.pop_front() else { return };
@@ -663,11 +882,16 @@ impl Keeper {
                 }
             }
             "key" => self.key(msg["key"].as_str().unwrap_or("")).await,
+            "all" => self.select_all().await,
             "back" => {
                 if let (Some(entry), _) = self.ways().await {
                     self.tell_page("Page.navigateToHistoryEntry", json!({ "entryId": entry })).await;
-                } else if self.pages.len() > 1 {
-                    self.close_page(self.pages.len() - 1).await;
+                } else if let Some(from) = self.tab().and_then(|t| t.from) {
+                    let (now, done) = (self.next(), self.shown);
+                    if let Some(opener) = self.tab_of(from) {
+                        opener.seen = now; // the one that closing leads to
+                        self.close_tab(done).await;
+                    }
                 }
             }
             "forward" => {
@@ -675,10 +899,16 @@ impl Keeper {
                     self.tell_page("Page.navigateToHistoryEntry", json!({ "entryId": entry })).await;
                 }
             }
-            "reload" => self.tell_page("Page.reload", json!({})).await,
+            "reload" => {
+                if self.page().is_some() {
+                    self.tell_page("Page.reload", json!({})).await;
+                } else {
+                    self.bring().await;
+                }
+            }
             "stop" => self.tell_page("Page.stopLoading", json!({})).await,
             "answer" => {
-                if let Some(page) = self.pages.last_mut() {
+                if let Some(page) = self.page() {
                     page.question = None;
                 }
                 let mut answer = json!({ "accept": msg["ok"] == json!(true) });
@@ -688,7 +918,7 @@ impl Keeper {
                 self.tell_page("Page.handleJavaScriptDialog", answer).await;
             }
             "pick" => {
-                if let Some(world) = self.pages.last_mut().and_then(|p| p.list.take()) {
+                if let Some(world) = self.page().and_then(|p| p.list.take()) {
                     let pick = json!({
                         "functionDeclaration": "function (i) { playdownPick(i); }",
                         "executionContextId": world,
@@ -698,7 +928,7 @@ impl Keeper {
                 }
             }
             "close" => {
-                self.last = None;
+                self.forget_tabs();
                 self.end().await;
                 self.say_state().await;
             }
@@ -707,46 +937,45 @@ impl Keeper {
         }
     }
 
-    async fn open(&mut self, typed: &str) {
+    fn forget_tabs(&mut self) {
+        self.tabs.clear();
+        self.shown = self.add_tab(None);
+    }
+
+    /// `apart`: from outside the tab, so never in place of a page that is
+    /// there. The tab that has the address already, or a new one.
+    async fn open(&mut self, typed: &str, apart: bool) {
         let Some(url) = address(typed) else {
             return self.trouble("That is not a web address. Try something like gitlab.example.com or localhost:3000.");
         };
-        self.last = None;
-        if self.chrome.is_none() {
-            // Said before Chrome is up: it takes a moment.
-            self.say(json!({ "ev": "state", "open": true, "url": url, "title": "", "loading": true, "back": false, "forward": false }));
-            let started = match browser(self.named.as_deref()) {
-                Some(browser) => Chrome::start(&browser, &self.profile).await,
-                None => Err(NO_BROWSER.to_string()),
-            };
-            match started {
-                Ok(mut chrome) => {
-                    if !self.cookies.is_empty() {
-                        chrome.tell(None, "Storage.setCookies", json!({ "cookies": self.cookies })).await;
-                    }
-                    self.chrome = Some(chrome);
-                }
-                Err(why) => {
-                    self.trouble(&why);
-                    return self.say_state().await;
-                }
+        if apart {
+            let same = |t: &&Tab| t.url.trim_end_matches('/') == url.trim_end_matches('/');
+            if let Some(id) = self.tabs.iter().find(same).map(|t| t.id) {
+                return self.show(id).await;
+            }
+            if self.tab().is_some_and(|t| t.target.is_some() || !t.url.is_empty()) {
+                let id = self.add_tab(None);
+                self.show(id).await;
             }
         }
-        if self.pages.is_empty() {
-            // Made ready first, then sent there (`page_opened`).
-            self.first = Some(url);
-            self.tell_chrome("Target.createTarget", json!({ "url": BLANK })).await;
-        } else {
-            self.tell_page("Page.navigate", json!({ "url": url })).await;
+        let Some(tab) = self.tab() else { return };
+        if tab.page.is_some() {
+            return self.tell_page("Page.navigate", json!({ "url": url })).await;
+        }
+        tab.url = url; // where its page goes when it comes
+        tab.title.clear();
+        if tab.target.is_none() {
+            self.wake().await;
         }
     }
 
     /// A place in the picture as Chrome takes it: it multiplies by how far the
     /// page is zoomed in.
-    fn place(&self, msg: &Value) -> (f64, f64) {
-        let zoom = self.pages.last().map_or(1.0, |p| p.zoom);
+    fn place(&mut self, msg: &Value) -> (f64, f64) {
         let side = |key: &str, most: u32| msg[key].as_f64().unwrap_or(0.0).clamp(0.0, f64::from(most));
-        (side("x", self.size.width) / zoom, side("y", self.size.height) / zoom)
+        let (x, y) = (side("x", self.size.width), side("y", self.size.height));
+        let zoom = self.page().map_or(1.0, |p| p.zoom);
+        (x / zoom, y / zoom)
     }
 
     /// One finger: a tap, or scrolling with everything that comes with it.
@@ -813,16 +1042,31 @@ impl Keeper {
         self.tell_page("Input.dispatchKeyEvent", press).await;
     }
 
-    /// Forget every login, cookie and visited page of this tab.
+    /// Everything in the field that has the focus: the shortcut of the
+    /// computer's keyboard, with its meaning said, as Chrome without a window
+    /// does not know it on a Mac.
+    async fn select_all(&mut self) {
+        let mut press = json!({
+            "type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65,
+            "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 }, "commands": ["selectAll"],
+        });
+        self.tell_page("Input.dispatchKeyEvent", press.clone()).await;
+        press["type"] = json!("keyUp");
+        press["commands"] = json!([]);
+        self.tell_page("Input.dispatchKeyEvent", press).await;
+    }
+
+    /// Forget every login, cookie and visited page of this tab. Bookmarks were
+    /// kept on purpose, and stay.
     async fn wipe(&mut self) {
+        self.forget_tabs();
         self.end().await;
-        self.last = None;
         self.cookies.clear();
         match tokio::fs::remove_dir_all(&self.profile).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 self.trouble(&format!("Not everything could be removed: {e}. The folder is {}.", self.profile.display()));
             }
-            _ => self.say(json!({ "ev": "note", "text": "Logins, cookies and history of this tab are gone." })),
+            _ => self.say(json!({ "ev": "note", "text": "Logins, cookies, history and tabs are gone. Bookmarks are still there." })),
         }
         self.say_state().await;
     }
@@ -843,21 +1087,15 @@ impl Keeper {
 
     /// To the page on screen.
     async fn tell_page(&mut self, method: &str, params: Value) {
-        if let Some(session) = self.pages.last().map(|p| p.session.clone()) {
+        if let Some(session) = self.page().map(|p| p.session.clone()) {
             self.tell_session(&session, method, params).await;
         }
     }
 
-    async fn close_page(&mut self, i: usize) {
-        if let Some(target) = self.pages.get(i).map(|p| p.target.clone()) {
-            self.tell_chrome("Target.closeTarget", json!({ "targetId": target })).await;
-        }
-    }
-
-    /// Have the last page drawn for the phone. `all`: also say again what the
+    /// Have the page on screen drawn for the phone. `all`: also say again what the
     /// phone cannot know: it just came, or the page did.
     async fn show_page(&mut self, all: bool) {
-        if !self.viewer.as_ref().is_some_and(|v| v.sized) || self.pages.is_empty() {
+        if !self.viewer.as_ref().is_some_and(|v| v.sized) || self.page().is_none() {
             return;
         }
         let Size { width, height, scale } = self.size;
@@ -876,16 +1114,24 @@ impl Keeper {
         if !all {
             return;
         }
+        // First which tab it is: the phone forgets the one before with it.
+        self.say_state().await;
         self.say_field();
-        if let Some(question) = self.pages.last().and_then(|p| p.question.clone()) {
+        self.say_fields();
+        if let Some(question) = self.page().and_then(|p| p.question.clone()) {
             self.say(question);
         }
-        self.say_state().await;
     }
 
     fn say_field(&mut self) {
-        let field = self.pages.last().and_then(|p| p.field);
+        let field = self.page().and_then(|p| p.field);
         self.say(json!({ "ev": "field", "on": field.is_some(), "password": field.is_some_and(|f| f.1) }));
+    }
+
+    fn say_fields(&mut self) {
+        let Some(page) = self.page() else { return };
+        let at: Vec<Value> = page.fields.iter().flat_map(|f| f.1.iter().cloned()).take(MOST_FIELDS).collect();
+        self.say(json!({ "ev": "fields", "at": at }));
     }
 
     // --- from Chrome ---
@@ -894,8 +1140,12 @@ impl Keeper {
         let method = event["method"].take();
         let mut params = event["params"].take();
         let session = event["sessionId"].as_str().unwrap_or("");
-        let on_screen = self.pages.last().is_some_and(|p| p.session == session);
-        let page = self.pages.iter_mut().find(|p| p.session == session);
+        let shown = self.shown;
+        let tab = self.tabs.iter_mut().find(|t| t.page.as_ref().is_some_and(|p| p.session == session));
+        let on_screen = tab.as_ref().is_some_and(|t| t.id == shown);
+        // Said of the page itself, not of a frame in it.
+        let whole = tab.as_ref().is_some_and(|t| t.target.as_deref() == params["frameId"].as_str());
+        let page = tab.and_then(|t| t.page.as_mut());
         match (method.as_str().unwrap_or(""), page) {
             ("Page.screencastFrame", Some(page)) => {
                 page.zoom = params["metadata"]["pageScaleFactor"].as_f64().filter(|z| *z > 0.0).unwrap_or(1.0);
@@ -910,24 +1160,40 @@ impl Keeper {
             ("Target.attachedToTarget", _) => self.page_opened(&params).await,
             ("Target.detachedFromTarget", _) => self.page_closed(params["sessionId"].as_str().unwrap_or("")).await,
             ("Target.targetInfoChanged", _) => {
-                // Another address or title: `ways` reads them.
-                if self.pages.last().is_some_and(|p| params["targetInfo"]["targetId"] == json!(p.target)) {
+                // Another address or title. For the tab on screen `ways` reads
+                // them again: Chrome does not say every title.
+                let info = &params["targetInfo"];
+                let known = self.tabs.iter_mut().find(|t| t.page.is_some() && t.target.as_deref() == info["targetId"].as_str());
+                if let Some(tab) = known {
+                    if let Some(url) = info["url"].as_str().filter(|url| url.starts_with("http")) {
+                        tab.url = url.to_string();
+                        // Without a title Chrome gives the address.
+                        let title = info["title"].as_str().unwrap_or("");
+                        let address = title.contains(['/', '.', ':']) && url.contains(title.trim_end_matches('/'));
+                        tab.title = if address { "" } else { title }.to_string();
+                    }
                     self.say_soon();
                 }
             }
-            ("Target.targetCrashed", _) => self.trouble("This page crashed. Load it again."),
+            ("Target.targetCrashed", _) => {
+                let crashed = self.tabs.iter().find(|t| t.target.as_deref() == params["targetId"].as_str()).map(|t| t.id);
+                match crashed {
+                    Some(id) if id != shown => self.sleep(id).await, // opened again when it is shown
+                    _ => self.trouble("This page crashed. Load it again."),
+                }
+            }
             ("Browser.downloadWillBegin", _) => {
                 self.trouble("Files are not downloaded in this tab. Get this one on the computer itself.");
                 // The first address was the file: no page follows.
-                if self.pages.last_mut().is_some_and(|p| std::mem::take(&mut p.blank)) {
+                if self.page().is_some_and(|p| std::mem::take(&mut p.blank)) {
                     self.show_page(false).await;
                 }
             }
-            ("Page.frameStartedLoading", Some(page)) if params["frameId"] == json!(page.target) => {
+            ("Page.frameStartedLoading", Some(page)) if whole => {
                 page.loading = true;
                 self.say_soon();
             }
-            ("Page.frameStoppedLoading", Some(page)) if params["frameId"] == json!(page.target) => {
+            ("Page.frameStoppedLoading", Some(page)) if whole => {
                 page.loading = false;
                 self.say_soon();
             }
@@ -935,10 +1201,31 @@ impl Keeper {
                 // Another document: its fields are not there any more.
                 page.blank &= params["frame"]["url"] == json!(BLANK);
                 page.list = None;
+                let fields = !std::mem::take(&mut page.fields).is_empty();
                 if page.field.take().is_some() && on_screen {
                     self.say_field();
                 }
+                if fields && on_screen {
+                    self.say_fields();
+                }
                 self.say_soon();
+            }
+            ("Runtime.executionContextDestroyed", Some(page)) => {
+                // A frame of the page is gone, and its fields with it.
+                let world = params["executionContextId"].as_i64().unwrap_or(0);
+                let fields = page.fields.len();
+                page.fields.retain(|f| f.0 != world);
+                let fewer = page.fields.len() != fields;
+                let focus = page.field.is_some_and(|f| f.0 == world);
+                if focus {
+                    page.field = None;
+                }
+                if focus && on_screen {
+                    self.say_field();
+                }
+                if fewer && on_screen {
+                    self.say_fields();
+                }
             }
             ("Page.javascriptDialogOpening", Some(page)) => {
                 let text: String = params["message"].as_str().unwrap_or("").chars().take(4000).collect();
@@ -987,7 +1274,7 @@ impl Keeper {
     fn told(&mut self, params: &Value, session: &str, on_screen: bool) {
         let Ok(mut told) = serde_json::from_str::<Value>(params["payload"].as_str().unwrap_or("")) else { return };
         let world = params["executionContextId"].as_i64().unwrap_or(0);
-        let Some(page) = self.pages.iter_mut().find(|p| p.session == session) else { return };
+        let Some(page) = self.tabs.iter_mut().filter_map(|t| t.page.as_mut()).find(|p| p.session == session) else { return };
         if let Some(on) = told["focus"].as_bool() {
             // Every frame speaks for itself: "no field any more" counts from
             // the frame that had it.
@@ -998,6 +1285,12 @@ impl Keeper {
             if on_screen {
                 self.say_field();
             }
+        } else if let Value::Array(at) = told["fields"].take() {
+            page.fields.retain(|f| f.0 != world);
+            page.fields.push((world, at.into_iter().take(MOST_FIELDS).collect()));
+            if on_screen {
+                self.say_fields();
+            }
         } else if told["select"].is_array() && on_screen {
             page.list = Some(world);
             self.say(json!({ "ev": "list", "options": told["select"].take(), "at": told["at"] }));
@@ -1007,22 +1300,34 @@ impl Keeper {
     /// A page came, by us or by another page: make it ready, then let it go on.
     async fn page_opened(&mut self, params: &Value) {
         let (Some(session), Some(target)) = (params["sessionId"].as_str(), params["targetInfo"]["targetId"].as_str()) else { return };
-        self.tell_page("Page.stopScreencast", json!({})).await; // the page before it
+        if let Some(i) = self.unwanted.iter().position(|t| t == target) {
+            self.unwanted.swap_remove(i);
+            return self.tell_chrome("Target.closeTarget", json!({ "targetId": target })).await;
+        }
+        let ours = self.tabs.iter().find(|t| t.target.as_deref() == Some(target)).map(|t| (t.id, t.url.clone()));
+        let (id, first, from) = match ours {
+            Some((id, url)) => (id, Some(url), None),
+            None => {
+                // Opened by a page: a tab of its own, next to that one.
+                let by = params["targetInfo"]["openerId"].as_str();
+                let from = self.tabs.iter().find(|t| by.is_some() && t.target.as_deref() == by).map_or(self.shown, |t| t.id);
+                (self.add_tab(Some(from)), None, Some(from))
+            }
+        };
         let agent = self.chrome.as_ref().map(|c| c.user_agent.clone()).unwrap_or_default();
-        // The one we asked for has no page that opened it.
-        let first = if params["targetInfo"]["openerId"].is_null() { self.first.take() } else { None };
-        self.pages.push(Page {
-            blank: first.is_some(),
-            target: target.to_string(),
-            session: session.to_string(),
-            url: first.clone().unwrap_or_else(|| params["targetInfo"]["url"].as_str().unwrap_or("").to_string()),
-            title: String::new(),
-            loading: true,
-            zoom: 1.0,
-            field: None,
-            list: None,
-            question: None,
-        });
+        if let Some(tab) = self.tab_of(id) {
+            tab.target = Some(target.to_string());
+            tab.page = Some(Page {
+                blank: first.is_some(),
+                session: session.to_string(),
+                loading: true,
+                zoom: 1.0,
+                field: None,
+                fields: Vec::new(),
+                list: None,
+                question: None,
+            });
+        }
         let ready = [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})), // or the binding stays silent
@@ -1031,32 +1336,33 @@ impl Keeper {
             ("Page.setInterceptFileChooserDialog", json!({ "enabled": true })),
             ("Emulation.setUserAgentOverride", json!({ "userAgent": agent })),
             ("Emulation.setTouchEmulationEnabled", json!({ "enabled": true, "maxTouchPoints": 5 })),
-            ("Emulation.setFocusEmulationEnabled", json!({ "enabled": true })),
+            ("Emulation.setFocusEmulationEnabled", json!({ "enabled": id == self.shown })),
         ];
         for (method, params) in ready {
-            self.tell_page(method, params).await;
+            self.tell_session(session, method, params).await;
         }
-        self.show_page(true).await;
-        self.tell_page("Runtime.runIfWaitingForDebugger", json!({})).await;
+        if from == Some(self.shown) {
+            self.show(id).await; // opened by the page one looks at
+        } else if id == self.shown {
+            self.show_page(true).await;
+        } else {
+            self.say_soon();
+        }
+        self.tell_session(session, "Runtime.runIfWaitingForDebugger", json!({})).await;
         if let Some(url) = first {
-            self.tell_page("Page.navigate", json!({ "url": url })).await;
+            self.tell_session(session, "Page.navigate", json!({ "url": url })).await;
         }
-        if self.pages.len() > MOST_PAGES {
-            self.close_page(0).await;
-        }
+        self.trim().await;
     }
 
+    /// A page closed itself, as a login window does when it is done.
     async fn page_closed(&mut self, session: &str) {
-        let Some(i) = self.pages.iter().position(|p| p.session == session) else { return };
-        let on_screen = i + 1 == self.pages.len();
-        self.pages.remove(i);
-        if self.pages.is_empty() {
-            // The last one closed itself: nothing is left to show.
-            self.end().await;
-            self.say_state().await;
-        } else if on_screen {
-            self.show_page(true).await;
-        }
+        let closed = self.tabs.iter_mut().find(|t| t.page.as_ref().is_some_and(|p| p.session == session));
+        let Some(tab) = closed else { return };
+        tab.page = None;
+        tab.target = None;
+        let id = tab.id;
+        self.close_tab(id).await;
     }
 }
 
@@ -1203,5 +1509,287 @@ mod tests {
         assert!(why.contains("did not start"), "{why}");
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Chrome that only knows which pages there are. `asked` gets everything
+    /// it was told; what it says itself is `said` by the test.
+    struct Fake {
+        keeper: Keeper,
+        phone: mpsc::Receiver<Message>,
+        asked: Arc<Mutex<Vec<Value>>>,
+        said: mpsc::UnboundedSender<Value>,
+        dir: PathBuf,
+    }
+
+    impl Fake {
+        async fn new(name: &str) -> Fake {
+            let (dir, sleeper) = stand_in(name, "exec cat");
+            let (to, mut orders) = pipe::pipe().unwrap();
+            let (said, events) = mpsc::unbounded_channel();
+            let waiting = Waiting::default();
+            let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+            let (answers, all, says) = (waiting.clone(), asked.clone(), said.clone());
+            tokio::spawn(async move {
+                let (mut buf, mut made) = (Vec::new(), 0);
+                while matches!(orders.read_buf(&mut buf).await, Ok(n) if n > 0) {
+                    while let Some(end) = buf.iter().position(|b| *b == 0) {
+                        let line: Vec<u8> = buf.drain(..=end).collect();
+                        let order: Value = serde_json::from_slice(&line[..end]).unwrap();
+                        let mut answer = json!({});
+                        match order["method"].as_str().unwrap() {
+                            "Target.createTarget" => {
+                                made += 1;
+                                answer = json!({ "targetId": format!("page{made}") });
+                                let _ = says.send(came(&format!("page{made}"), Value::Null));
+                            }
+                            "Page.getNavigationHistory" => answer = json!({ "currentIndex": 0, "entries": [{ "id": 1, "url": BLANK }] }),
+                            _ => {}
+                        }
+                        let id = order["id"].as_u64().unwrap();
+                        all.lock().unwrap().push(order);
+                        if let Some(waits) = answers.lock().unwrap().remove(&id) {
+                            let _ = waits.send(answer);
+                        }
+                    }
+                }
+            });
+            let child = tokio::process::Command::new(sleeper).stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true).spawn().unwrap();
+            let mut keeper = Keeper::new(dir.join("web-profile"), Some(dir.join("no-browser")));
+            keeper.chrome = Some(Chrome { child, to, next: 0, waiting, events, user_agent: String::new() });
+            let (out, phone) = mpsc::channel(4096);
+            keeper.joined(1, out).await;
+            let mut fake = Fake { keeper, phone, asked, said, dir };
+            fake.phone(json!({ "op": "size", "w": 390, "h": 700, "dpr": 2 })).await;
+            fake
+        }
+
+        /// The phone says something, and Chrome what follows from it.
+        async fn phone(&mut self, msg: Value) {
+            self.keeper.heard(msg).await;
+            self.settle().await;
+        }
+
+        async fn settle(&mut self) {
+            while let Some(chrome) = self.keeper.chrome.as_mut() {
+                // Answered when it has heard everything before it.
+                chrome.ask_within(ANSWER_WITHIN, "Browser.getVersion", json!({})).await;
+                let Ok(event) = chrome.events.try_recv() else { break };
+                self.keeper.happened(event).await;
+            }
+            if self.keeper.say_at.is_some() {
+                self.keeper.say_state().await;
+            }
+        }
+
+        async fn chrome(&mut self, event: Value) {
+            self.said.send(event).unwrap();
+            self.settle().await;
+        }
+
+        /// The last thing of a kind the phone was told.
+        fn last(&mut self, kind: &str) -> Value {
+            let mut last = Value::Null;
+            while let Ok(message) = self.phone.try_recv() {
+                let Message::Text(text) = message else { continue };
+                let said: Value = serde_json::from_str(text.as_str()).unwrap();
+                if said["ev"] == kind {
+                    last = said;
+                }
+            }
+            last
+        }
+
+        /// What Chrome was told since the last time, by its name.
+        fn told(&self, method: &str) -> Vec<Value> {
+            std::mem::take(&mut *self.asked.lock().unwrap()).into_iter().filter(|o| o["method"] == method).map(|o| o["params"].clone()).collect()
+        }
+
+        fn urls(&self) -> Vec<&str> {
+            self.keeper.tabs.iter().map(|t| t.url.as_str()).collect()
+        }
+
+        fn awake(&self) -> Vec<bool> {
+            self.keeper.tabs.iter().map(|t| t.page.is_some()).collect()
+        }
+
+        fn at(&self, i: usize) -> u64 {
+            self.keeper.tabs[i].id
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn came(target: &str, opener: Value) -> Value {
+        json!({ "method": "Target.attachedToTarget", "params": { "sessionId": format!("to-{target}"), "targetInfo": { "targetId": target, "url": "", "openerId": opener } } })
+    }
+
+    fn gone(target: &str) -> Value {
+        json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": format!("to-{target}") } })
+    }
+
+    #[tokio::test]
+    async fn every_link_from_outside_gets_a_tab_and_none_is_opened_twice() {
+        let mut f = Fake::new("apart").await;
+        assert_eq!(f.last("state")["open"], json!(false));
+        // The new tab that is there takes the first one.
+        f.phone(json!({ "op": "open", "url": "https://a.example/", "apart": true })).await;
+        f.phone(json!({ "op": "open", "url": "https://b.example/1", "apart": true })).await;
+        assert_eq!(f.urls(), ["https://a.example/", "https://b.example/1"]);
+        let state = f.last("state");
+        assert_eq!((&state["url"], &state["tab"]), (&json!("https://b.example/1"), &json!(f.at(1))));
+        assert_eq!(state["tabs"].as_array().unwrap().len(), 2);
+        f.phone(json!({ "op": "open", "url": "a.example", "apart": true })).await;
+        assert_eq!(f.last("state")["tab"], json!(f.at(0)));
+        assert_eq!(f.urls().len(), 2);
+        // Typed in the tab, it goes to the page that is there.
+        f.told("");
+        f.phone(json!({ "op": "open", "url": "c.example" })).await;
+        assert_eq!(f.told("Page.navigate"), [json!({ "url": "https://c.example" })]);
+        assert_eq!(f.urls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_new_tab_is_enough_and_closing_the_last_ends_the_browser() {
+        let mut f = Fake::new("last").await;
+        f.phone(json!({ "op": "open", "url": "a.example" })).await;
+        f.phone(json!({ "op": "tab_new" })).await;
+        f.phone(json!({ "op": "tab_new" })).await;
+        assert_eq!(f.urls(), ["https://a.example", ""]);
+        assert_eq!(f.last("state")["open"], json!(false));
+        // Closed: back to the one before.
+        f.phone(json!({ "op": "tab_close", "id": f.at(1) })).await;
+        assert_eq!(f.last("state")["url"], json!("https://a.example"));
+        assert!(f.keeper.chrome.is_some());
+        f.phone(json!({ "op": "tab_close", "id": f.at(0) })).await;
+        assert_eq!(f.urls(), [""]);
+        assert!(f.keeper.chrome.is_none());
+        let state = f.last("state");
+        assert_eq!((&state["open"], state["tabs"].as_array().unwrap().len()), (&json!(false), 1));
+        // A tab that is not there.
+        f.phone(json!({ "op": "tab_close", "id": 999 })).await;
+        f.phone(json!({ "op": "tab_show", "id": 999 })).await;
+        assert_eq!(f.urls(), [""]);
+    }
+
+    #[tokio::test]
+    async fn a_page_opened_by_a_page_goes_back_to_it() {
+        let mut f = Fake::new("opened").await;
+        f.phone(json!({ "op": "open", "url": "a.example" })).await;
+        f.phone(json!({ "op": "open", "url": "z.example", "apart": true })).await;
+        f.phone(json!({ "op": "tab_show", "id": f.at(0) })).await;
+        f.chrome(came("login", json!("page1"))).await;
+        // Next to its opener, on screen, and "back" leads there.
+        assert_eq!(f.keeper.tabs.iter().map(|t| t.target.as_deref().unwrap()).collect::<Vec<_>>(), ["page1", "login", "page2"]);
+        let state = f.last("state");
+        assert_eq!((&state["tab"], &state["back"]), (&json!(f.at(1)), &json!(true)));
+        f.told("");
+        f.phone(json!({ "op": "back" })).await;
+        assert_eq!(f.told("Target.closeTarget"), [json!({ "targetId": "login" })]);
+        assert_eq!((f.last("state")["url"].clone(), f.urls().len()), (json!("https://a.example"), 2));
+        // Or it closes itself, as a login window does.
+        f.chrome(came("again", json!("page1"))).await;
+        assert_eq!(f.urls().len(), 3);
+        f.chrome(gone("again")).await;
+        assert_eq!((f.last("state")["url"].clone(), f.urls().len()), (json!("https://a.example"), 2));
+        // One opened by a page out of sight does not push itself in front.
+        f.chrome(came("other", json!("page2"))).await;
+        assert_eq!((f.last("state")["url"].clone(), f.urls().len()), (json!("https://a.example"), 3));
+    }
+
+    #[tokio::test]
+    async fn only_so_many_pages_are_awake() {
+        let mut f = Fake::new("sleep").await;
+        for i in 0..MOST_PAGES + 2 {
+            f.phone(json!({ "op": "open", "url": format!("https://example.com/{i}"), "apart": true })).await;
+        }
+        assert_eq!(f.keeper.tabs.len(), MOST_PAGES + 2);
+        assert_eq!(f.awake(), [vec![false; 2], vec![true; MOST_PAGES]].concat());
+        // Shown again it is opened again, and the next oldest one sleeps.
+        f.told("");
+        f.phone(json!({ "op": "tab_show", "id": f.at(0) })).await;
+        assert_eq!(f.told("Page.navigate"), [json!({ "url": "https://example.com/0" })]);
+        assert_eq!(f.awake(), [vec![true, false, false], vec![true; MOST_PAGES - 1]].concat());
+        assert_eq!(f.last("state")["asleep"], json!(false));
+
+        // Closed to rest, every tab sleeps; the phone is back where it was.
+        f.keeper.end().await;
+        assert_eq!(f.awake(), vec![false; MOST_PAGES + 2]);
+        f.keeper.say_state().await;
+        let state = f.last("state");
+        assert_eq!((&state["open"], &state["asleep"], &state["url"]), (&json!(true), &json!(true), &json!("https://example.com/0")));
+        // No browser to open it with: said, and the tab is still there.
+        f.phone(json!({ "op": "reload" })).await;
+        assert_eq!(f.last("err")["text"], json!(NO_BROWSER));
+        assert_eq!(f.urls()[0], "https://example.com/0");
+        for i in 0..MOST_TABS + 3 {
+            f.phone(json!({ "op": "open", "url": format!("https://more.example/{i}"), "apart": true })).await;
+        }
+        f.keeper.trim().await;
+        assert_eq!(f.keeper.tabs.len(), MOST_TABS);
+    }
+
+    #[tokio::test]
+    async fn a_tab_closed_before_its_page_came_stays_closed() {
+        let mut f = Fake::new("early").await;
+        f.phone(json!({ "op": "open", "url": "a.example" })).await;
+        // Said in one go, before Chrome's side of it is heard.
+        f.keeper.heard(json!({ "op": "open", "url": "b.example", "apart": true })).await;
+        f.keeper.heard(json!({ "op": "tab_close", "id": f.at(1) })).await;
+        f.settle().await;
+        assert_eq!(f.urls(), ["https://a.example"]);
+        assert_eq!(f.told("Target.closeTarget"), [json!({ "targetId": "page2" })]);
+        assert!(f.keeper.unwanted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_phone_knows_the_fields_of_the_page_on_screen() {
+        let mut f = Fake::new("fields").await;
+        let told = |target: &str, world: u32, what: Value| {
+            json!({ "method": "Runtime.bindingCalled", "sessionId": format!("to-{target}"), "params": { "name": TELL, "executionContextId": world, "payload": what.to_string() } })
+        };
+        f.phone(json!({ "op": "open", "url": "a.example" })).await;
+        f.phone(json!({ "op": "open", "url": "b.example", "apart": true })).await;
+        f.chrome(told("page2", 1, json!({ "fields": [[1, 2, 3, 4, 0]] }))).await;
+        f.chrome(told("page2", 7, json!({ "fields": [[5, 6, 7, 8, 1]] }))).await; // a frame in it
+        assert_eq!(f.last("fields")["at"], json!([[1, 2, 3, 4, 0], [5, 6, 7, 8, 1]]));
+        // Not of a page out of sight, until it is shown.
+        f.chrome(told("page1", 1, json!({ "fields": [[9, 9, 9, 9, 0]] }))).await;
+        assert_eq!(f.last("fields"), Value::Null);
+        f.phone(json!({ "op": "tab_show", "id": f.at(0) })).await;
+        assert_eq!(f.last("fields")["at"], json!([[9, 9, 9, 9, 0]]));
+        f.phone(json!({ "op": "tab_show", "id": f.at(1) })).await;
+        // Another document: nothing of the last one is left.
+        f.chrome(json!({ "method": "Page.frameNavigated", "sessionId": "to-page2", "params": { "frame": { "url": "https://b.example/2" } } })).await;
+        assert_eq!(f.last("fields")["at"], json!([]));
+        f.chrome(told("page2", 1, json!({ "fields": [[1, 2, 3, 4, 0]] }))).await;
+        f.chrome(told("page2", 7, json!({ "fields": [[5, 6, 7, 8, 1]] }))).await;
+        // The frame goes, and the focus that was in it.
+        f.chrome(told("page2", 7, json!({ "focus": true, "password": true }))).await;
+        assert_eq!(f.last("field"), json!({ "ev": "field", "on": true, "password": true }));
+        f.chrome(json!({ "method": "Runtime.executionContextDestroyed", "sessionId": "to-page2", "params": { "executionContextId": 7 } })).await;
+        assert_eq!(f.last("fields")["at"], json!([[1, 2, 3, 4, 0]]));
+        assert_eq!(f.keeper.page().unwrap().field, None);
+    }
+
+    #[tokio::test]
+    async fn bookmarks_go_to_the_phone_and_survive_clearing() {
+        let mut f = Fake::new("marks").await;
+        assert_eq!(f.last("marks")["list"], json!([]));
+        f.phone(json!({ "op": "mark", "url": "gitlab.example.com", "title": "GitLab" })).await;
+        let kept = json!([{ "url": "https://gitlab.example.com", "title": "GitLab" }]);
+        assert_eq!(f.last("marks")["list"], kept);
+        f.phone(json!({ "op": "mark", "url": "javascript:alert(1)", "title": "x" })).await;
+        assert!(f.last("err")["text"].as_str().unwrap().contains("not a web address"));
+        f.phone(json!({ "op": "wipe" })).await;
+        let (out, phone) = mpsc::channel(64);
+        f.phone = phone;
+        f.keeper.joined(2, out).await;
+        assert_eq!(f.last("marks")["list"], kept);
+        f.phone(json!({ "op": "unmark", "url": "https://gitlab.example.com" })).await;
+        assert_eq!(f.last("marks")["list"], json!([]));
     }
 }
