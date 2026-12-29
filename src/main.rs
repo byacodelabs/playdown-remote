@@ -11,6 +11,7 @@ mod devices;
 mod download;
 mod listing;
 mod https;
+mod net;
 mod pairing;
 mod parts;
 mod redact;
@@ -58,11 +59,11 @@ fn help() -> ! {
 /// "lan" | "tailscale".
 fn addresses(port: u16, token: &str) -> Vec<(String, String)> {
     let mut urls: Vec<(String, String)> = Vec::new();
-    if let Ok(ip) = local_ip_address::local_ip() {
+    if let Some(ip) = net::local_ip() {
         urls.push((format!("http://{ip}:{port}/#t={token}"), "lan".into()));
     }
     // Tailscale interfaces (100.x.y.z) get their own entry.
-    for ip in tailscale_ips() {
+    for ip in net::tailscale_ips() {
         urls.push((format!("http://{ip}:{port}/#t={token}"), "tailscale".into()));
     }
     urls.dedup();
@@ -74,8 +75,8 @@ fn addresses(port: u16, token: &str) -> Vec<(String, String)> {
 /// this order.
 pub(crate) fn app_addrs(port: u16) -> Vec<(String, &'static str)> {
     let mut addrs: Vec<(String, &'static str)> =
-        tailscale_ips().into_iter().map(|ip| (format!("{ip}:{port}"), "tailscale")).collect();
-    if let Ok(ip) = local_ip_address::local_ip() {
+        net::tailscale_ips().into_iter().map(|ip| (format!("{ip}:{port}"), "tailscale")).collect();
+    if let Some(ip) = net::local_ip() {
         let addr = format!("{ip}:{port}");
         if ip.is_ipv4() && !addrs.iter().any(|(known, _)| *known == addr) {
             addrs.push((addr, "lan"));
@@ -120,19 +121,6 @@ fn host_name() -> String {
     }
 }
 
-/// This machine's Tailscale IPv4 addresses (100.x.y.z), if any.
-pub(crate) fn tailscale_ips() -> Vec<std::net::IpAddr> {
-    local_ip_address::list_afinet_netifas()
-        .map(|ifaces| {
-            ifaces
-                .into_iter()
-                .map(|(_, ip)| ip)
-                .filter(|ip| ip.is_ipv4() && ip.to_string().starts_with("100."))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 pub(crate) fn qr_art(url: &str) -> Option<String> {
     qrcode::QrCode::new(url.as_bytes()).ok().map(|code| {
         code.render::<qrcode::render::unicode::Dense1x2>()
@@ -170,7 +158,7 @@ async fn keep_https(port: u16, ctl: std::sync::Arc<control::Control>, tailscale_
         let mut state = https::ensure(port).await;
         // Tailscale has its address a moment before it says that it runs.
         for _ in 0..5 {
-            if !state.tailscale_down() || tailscale_ips().is_empty() {
+            if !state.tailscale_down() || net::tailscale_ips().is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;

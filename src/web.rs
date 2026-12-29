@@ -356,8 +356,8 @@ fn way_in(peer: &SocketAddr, headers: &HeaderMap) -> &'static str {
     // Tailscale's addresses are 100.64.0.0/10. A network may hand those out
     // itself (some providers do): when our own address on the network is one
     // of them, such a peer proves nothing, and is taken for the lesser.
-    let lan_is_cgnat = matches!(local_ip_address::local_ip(), Ok(std::net::IpAddr::V4(own)) if cgnat(own) && !crate::tailscale_ips().contains(&std::net::IpAddr::V4(own)));
-    if cgnat(ip) && !crate::tailscale_ips().is_empty() && !lan_is_cgnat {
+    let lan_is_cgnat = matches!(crate::net::local_ip(), Some(std::net::IpAddr::V4(own)) if cgnat(own) && !crate::net::tailscale_ips().contains(&std::net::IpAddr::V4(own)));
+    if cgnat(ip) && !crate::net::tailscale_ips().is_empty() && !lan_is_cgnat {
         "tailscale"
     } else {
         "lan"
@@ -884,7 +884,7 @@ async fn client(socket: WebSocket, st: AppState, device: Option<DeviceInfo>, via
     // Where "localhost" links can be reached over Tailscale, for a phone that
     // came in over the LAN. Sent only after the token check, so the page
     // itself never shows this address to anyone.
-    let tailscale = crate::tailscale_ips().first().map(|ip| ip.to_string());
+    let tailscale = crate::net::tailscale_ips().first().map(|ip| ip.to_string());
     // Listening starts here, before `hello` and the replayed lists: what
     // Playdown says from now on is not missed, and whether it is there is
     // read in the same step (see `Hub::subscribe`), so `playdown` in `hello`
@@ -2842,7 +2842,7 @@ mod tests {
         assert_eq!(way_in(&from("[::1]:50000"), &none), "lan");
         assert_eq!(way_in(&from("100.128.0.1:50000"), &none), "lan", "just outside Tailscale's range");
         // A peer in Tailscale's range counts only when this computer is on a tailnet.
-        let expect = if crate::tailscale_ips().is_empty() { "lan" } else { "tailscale" };
+        let expect = if crate::net::tailscale_ips().is_empty() { "lan" } else { "tailscale" };
         assert_eq!(way_in(&from("100.90.1.2:50000"), &none), expect);
         assert_eq!(way_in(&from("[::ffff:100.90.1.2]:50000"), &none), expect);
     }

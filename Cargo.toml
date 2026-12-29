@@ -20,12 +20,19 @@ ring = "0.17"
 # One signal setting (see control.rs). Already in the tree.
 libc = "0.2"
 qrcode = "0.14"
-local-ip-address = "0.6"
 # Telegram bot (long polling). rustls so Linux builds don't need OpenSSL.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # Virtual terminal for readable /tail snippets — TUIs repaint with cursor
 # positioning, so only a rendered screen (not the byte stream) reads as text.
 vt100 = "0.15"
+
+# This computer's addresses (net.rs). local-ip-address never frees the list it
+# asks macOS for, and that list is read every 3 seconds.
+[target.'cfg(target_os = "macos")'.dependencies]
+if-addrs = { version = "0.16", features = ["link-local"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+local-ip-address = "0.6"
 
 [profile.release]
 codegen-units = 1
